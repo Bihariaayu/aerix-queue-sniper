@@ -350,6 +350,8 @@ class MultiUserSniperEngine:
         # Track which users are in queue per channel: channel_id -> set of user_ids
         self.users_in_queue: dict[str, set[str]] = {cid: set() for cid in self.targets}
         self.active_message_id: dict[str, str | None] = {cid: None for cid in self.targets}
+        self.active_components: dict[str, list] = {cid: [] for cid in self.targets}
+        self.user_click_timestamps: dict[tuple[str, str], float] = {}
         self.clicked_messages: dict[str, float] = {}
 
         self.session_id: str | None = None
@@ -443,18 +445,18 @@ class MultiUserSniperEngine:
                         if is_closed or not components:
                             self.users_in_queue[cid].clear()
                             self.active_message_id[cid] = None
+                            self.active_components[cid] = []
                             logger.info("[QUEUE CLOSED] [%s] Queue is currently CLOSED. Auto-joiner is ARMED for all linked accounts!", name)
                         else:
                             self.active_message_id[cid] = mid
-                            for u in self.user_mgr.get_active_users():
-                                uid = u["discord_id"]
-                                if f"<@{uid}>" in desc_text or f"<@!{uid}>" in desc_text:
-                                    self.users_in_queue[cid].add(uid)
+                            self.active_components[cid] = components
+                            self._sync_queue_embed_state(cid, embeds)
                             in_q_count = len(self.users_in_queue[cid])
                             logger.info("[QUEUE OPEN] [%s] Queue is OPEN! (%d linked users currently in queue).", name, in_q_count)
                 elif resp.status_code in (403, 404):
                     self.users_in_queue[cid].clear()
                     self.active_message_id[cid] = None
+                    self.active_components[cid] = []
                     logger.info("[CHANNEL LOCKED] [%s] Channel is currently LOCKED / CLOSED. Auto-joiner is ARMED and ready for when it opens!", name)
             except Exception as exc:
                 logger.warning("[%s] Initial check error: %s", name, exc)
@@ -475,15 +477,23 @@ class MultiUserSniperEngine:
 
         return True
 
-    def _check_queue_closed(self, channel_id: str, embeds: list[dict]) -> None:
+    def _sync_queue_embed_state(self, channel_id: str, embeds: list[dict]) -> None:
+        if not embeds:
+            return
+
         target_name = self.targets[channel_id]["name"]
         is_queue_closed = False
-        desc_text = ""
+        full_text = ""
 
         for e in embeds:
             title = (e.get("title") or "").lower()
             desc = e.get("description") or ""
-            desc_text += " " + desc
+            fields_text = ""
+            for f in e.get("fields", []):
+                fields_text += " " + (f.get("name") or "") + " " + (f.get("value") or "")
+            footer_text = ((e.get("footer") or {}).get("text") or "")
+            full_text += " " + title + " " + desc + " " + fields_text + " " + footer_text
+
             if any(w in title for w in ("no testers", "queue closed", "closed", "inactive", "offline")):
                 is_queue_closed = True
 
@@ -492,16 +502,63 @@ class MultiUserSniperEngine:
                 count = len(self.users_in_queue[channel_id])
                 self.users_in_queue[channel_id].clear()
                 self.active_message_id[channel_id] = None
+                self.active_components[channel_id] = []
                 logger.info("[QUEUE CLOSED] %s queue has closed / tester offline. Re-armed for all %d users!", target_name, count)
             return
 
+        full_text_lower = full_text.lower()
+        now = time.time()
         eligible_users = self.cached_eligible_users.get(channel_id, [])
+
         for u in eligible_users:
             uid = u["discord_id"]
-            if f"<@{uid}>" in desc_text or f"<@!{uid}>" in desc_text:
+            ign = (u.get("minecraft_ign") or "").strip().lower()
+            uname = (u.get("discord_username") or "").strip().lower()
+
+            mention_match = f"<@{uid}>" in full_text or f"<@!{uid}>" in full_text
+            ign_match = bool(ign and len(ign) > 2 and ign in full_text_lower)
+            uname_match = bool(uname and len(uname) > 2 and uname in full_text_lower)
+            is_present = mention_match or ign_match or uname_match
+
+            if is_present:
                 if uid not in self.users_in_queue[channel_id]:
                     self.users_in_queue[channel_id].add(uid)
-                    logger.info("[IN QUEUE] Detected %s in %s queue list. Skipping repeated clicks.", u["discord_username"], target_name)
+                    logger.info("[IN QUEUE] Detected %s in %s waitlist. Skipping duplicate clicks.", u["discord_username"], target_name)
+            else:
+                last_clicked = self.user_click_timestamps.get((channel_id, uid), 0)
+                if (now - last_clicked) > 8.0:
+                    if uid in self.users_in_queue[channel_id]:
+                        self.users_in_queue[channel_id].discard(uid)
+                        logger.info("[QUEUE CLEARED] %s is no longer in %s waitlist. Re-armed for next queue round!", u["discord_username"], target_name)
+
+    def _check_queue_closed(self, channel_id: str, embeds: list[dict]) -> None:
+        self._sync_queue_embed_state(channel_id, embeds)
+
+    async def check_single_channel_state(self, channel_id: str) -> None:
+        """Called on CHANNEL_UPDATE to immediately scan channel when unlocked."""
+        token = self.get_listener_token()
+        if not token:
+            return
+        headers = {"Authorization": token, "User-Agent": USER_AGENT}
+        try:
+            if self.aio_session and not self.aio_session.closed:
+                async with self.aio_session.get(
+                    f"https://discord.com/api/v9/channels/{channel_id}/messages?limit=1",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=4)
+                ) as resp:
+                    if resp.status == 200:
+                        msgs = await resp.json()
+                        if msgs:
+                            self.process_message(msgs[0], "MESSAGE_CREATE")
+            else:
+                resp = requests.get(f"https://discord.com/api/v9/channels/{channel_id}/messages?limit=1", headers=headers, timeout=5)
+                if resp.status_code == 200:
+                    msgs = resp.json()
+                    if msgs:
+                        self.process_message(msgs[0], "MESSAGE_CREATE")
+        except Exception as exc:
+            logger.warning("[CHANNEL SCAN ERROR] %s: %s", channel_id, exc)
 
     async def handle_modal_aio(self, user: dict, modal_data: dict, guild_id: str, channel_id: str, app_id: str) -> None:
         """Instant auto-submit of IGN modal over pre-warmed connection."""
@@ -650,15 +707,18 @@ class MultiUserSniperEngine:
                         pass
             elif status in (403, 404):
                 self.users_in_queue[channel_id].discard(uid)
+                self.user_click_timestamps.pop((channel_id, uid), None)
                 logger.warning("[MISSING ACCESS] User %s HTTP %d (Not in %s)", uname, status, target_name)
             elif status == 429:
                 self.users_in_queue[channel_id].discard(uid)
                 logger.warning("[RATE LIMITED] User %s rate limited (HTTP 429)", uname)
             else:
                 self.users_in_queue[channel_id].discard(uid)
+                self.user_click_timestamps.pop((channel_id, uid), None)
                 logger.warning("[SNIPE FAILED] User %s HTTP %d: %s (%.1fms)", uname, status, resp_bytes[:120].decode("utf-8", "ignore"), latency)
         except Exception as exc:
             self.users_in_queue[channel_id].discard(uid)
+            self.user_click_timestamps.pop((channel_id, uid), None)
             logger.error("[SNIPE ERROR] Snipe error for user %s: %s", uname, exc)
 
     def process_message(self, data: dict, event_type: str) -> None:
@@ -669,15 +729,27 @@ class MultiUserSniperEngine:
         if channel_id not in self.targets:
             return
 
+        # -----------------------------------------------------------------
+        # STEP 1: Always synchronize who is in the waitlist from embed
+        # -----------------------------------------------------------------
+        embeds = data.get("embeds") or []
+        if embeds:
+            self._sync_queue_embed_state(channel_id, embeds)
+
+        # -----------------------------------------------------------------
+        # STEP 2: Cache & resolve components (handles partial MESSAGE_UPDATE)
+        # -----------------------------------------------------------------
         components = data.get("components")
+        if components is not None:
+            self.active_components[channel_id] = components
+        else:
+            components = self.active_components.get(channel_id, [])
+
         if not components:
-            embeds = data.get("embeds")
-            if embeds:
-                self._check_queue_closed(channel_id, embeds)
             return
 
         # -----------------------------------------------------------------
-        # FAST-PATH 1: Scan components for Join/Waitlist button immediately
+        # STEP 3: Scan components for active Join/Waitlist button
         # -----------------------------------------------------------------
         matched_button = None
         for row in components:
@@ -690,32 +762,35 @@ class MultiUserSniperEngine:
                 break
 
         if not matched_button:
-            embeds = data.get("embeds")
-            if embeds:
-                self._check_queue_closed(channel_id, embeds)
             return
 
         # -----------------------------------------------------------------
-        # FAST-PATH 2: O(1) in-memory lookup of eligible users
+        # STEP 4: O(1) in-memory lookup of eligible users NOT already in waitlist
         # -----------------------------------------------------------------
+        now = time.time()
         eligible_users = self.cached_eligible_users.get(channel_id, ())
-        users_to_snipe = [u for u in eligible_users if u["discord_id"] not in self.users_in_queue[channel_id]]
+        users_to_snipe = [
+            u for u in eligible_users
+            if u["discord_id"] not in self.users_in_queue[channel_id]
+            and (now - self.user_click_timestamps.get((channel_id, u["discord_id"]), 0)) > 4.0
+        ]
         if not users_to_snipe:
             return
 
         target = self.targets[channel_id]
         guild_id = target["guild_id"]
         target_name = target["name"]
-        message_id = str(data.get("id", ""))
+        message_id = str(data.get("id") or self.active_message_id.get(channel_id) or "")
         app_id = str(data.get("application_id") or (data.get("author") or {}).get("id") or "1328378417145446440")
         custom_id = matched_button.get("custom_id", "")
         label = matched_button.get("label", "")
 
         # -----------------------------------------------------------------
-        # FAST-PATH 3: Instant non-blocking async dispatch over pre-warmed sockets
+        # STEP 5: Instant non-blocking async dispatch over pre-warmed sockets
         # -----------------------------------------------------------------
         for rank, u in enumerate(users_to_snipe, 1):
-            self.users_in_queue[channel_id].add(u["discord_id"])
+            uid = u["discord_id"]
+            self.user_click_timestamps[(channel_id, uid)] = now
             prio = int(u.get("priority", 0))
             if prio > 0:
                 logger.info("[PRIORITY DISPATCH] #%d %s (Priority: %d) -> Pre-warmed fast-path socket", rank, u["discord_username"], prio)
@@ -862,6 +937,12 @@ class MultiUserSniperEngine:
 
                     elif t in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
                         self.process_message(d, t)
+
+                    elif t == "CHANNEL_UPDATE":
+                        cid = str(d.get("id", ""))
+                        if cid in self.targets:
+                            logger.info("[CHANNEL UNLOCKED/UPDATED] %s channel updated. Scanning queue state...", self.targets[cid]["name"])
+                            asyncio.create_task(self.check_single_channel_state(cid))
 
                     elif op == 7:
                         logger.warning("Gateway requested reconnect (op 7).")
