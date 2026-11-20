@@ -168,6 +168,7 @@ Users can link their account in Discord using `/link` or `q?link`. A private mod
 | `q?status` / `/status` | 📊 General | Check your linked status, IGN, and live state of all 16 queues. |
 | `q?ign <name>` / `/ign` | 🎮 General | Update your Minecraft In-Game Name anytime. |
 | `q?unlink` / `/unlink` | ❌ General | Disconnect your account from the bot. |
+| `q?joinall` / `/joinall` | ⚡ General | 1-Click auto-join all 16 tier testing servers you haven't joined yet. |
 | `q?queues` / `/queues` | 📋 General | View all 16 monitored queue channels. |
 | `q?invites` / `/invites` | 🌐 General | Get official Discord invite links for all tier servers. |
 | `q?setchannel [#ch]` | 🛡️ Admin | Restrict bot commands to a specific channel. |

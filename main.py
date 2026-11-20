@@ -630,22 +630,7 @@ class MultiUserSniperEngine:
                         pass
             elif status in (403, 404):
                 self.users_in_queue[channel_id].discard(uid)
-                logger.warning("[MISSING ACCESS] User %s HTTP %d: %s (Not in %s)", uname, status, resp_bytes[:120].decode("utf-8", "ignore"), target_name)
-                if self.bot_notifier:
-                    invite_url = DEFAULT_INVITES.get(str(guild_id), "https://discord.gg/tiers")
-                    box = make_box("ᴀᴄᴛɪᴏɴ ʀᴇǫᴜɪʀᴇᴅ", [
-                        ("STATUS", "NOT IN QUEUE SERVER"),
-                        ("TARGET", target_name.upper()),
-                        ("OPERATOR", f"@{uname}"),
-                        ("ACTION", "JOIN SERVER TO ENABLE QUEUE SNIPER"),
-                        ("INVITE", invite_url),
-                    ])
-                    self.bot_notifier(
-                        user_id=int(uid),
-                        title="ACTION REQUIRED : JOIN SERVER",
-                        message=box,
-                        color=0xF39C12,
-                    )
+                logger.warning("[MISSING ACCESS] User %s HTTP %d (Not in %s)", uname, status, target_name)
             elif status == 429:
                 self.users_in_queue[channel_id].discard(uid)
                 logger.warning("[RATE LIMITED] User %s rate limited (HTTP 429)", uname)
@@ -869,6 +854,8 @@ class MultiUserSniperEngine:
 # ---------------------------------------------------------------------------
 
 USER_GUILDS_CACHE: dict[str, tuple[float, set[str]]] = {}
+GLOBAL_USER_MGR: UserManager | None = None
+GLOBAL_SNIPER: MultiUserSniperEngine | None = None
 
 
 def get_user_guild_ids(user: dict, force_refresh: bool = False) -> set[str]:
@@ -933,17 +920,189 @@ def get_user_missing_targets(user: dict, sniper: MultiUserSniperEngine, force_re
     return missing
 
 
+def extract_invite_code(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if "discord.gg/" in url:
+        return url.split("discord.gg/")[-1]
+    if "discord.com/invite/" in url:
+        return url.split("discord.com/invite/")[-1]
+    return url
+
+
+async def execute_auto_join_for_user(user: dict, sniper: MultiUserSniperEngine, targets_to_join: list[dict]) -> tuple[list[str], list[dict]]:
+    token = user.get("token")
+    if not token or not sniper:
+        return [], targets_to_join
+
+    headers = {
+        "Authorization": token,
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        "x-super-properties": sniper.super_props,
+    }
+
+    joined_names = []
+    failed_targets = []
+    seen_guilds = set()
+
+    for t in targets_to_join:
+        gid = str(t.get("guild_id", ""))
+        if gid and gid in seen_guilds:
+            continue
+        if gid:
+            seen_guilds.add(gid)
+
+        url = t.get("invite_url") or DEFAULT_INVITES.get(gid, "")
+        code = extract_invite_code(url)
+        if not code:
+            continue
+
+        short_name = t.get("short_name") or get_queue_short_name(t)
+        try:
+            res = requests.post(f"https://discord.com/api/v9/invites/{code}", headers=headers, json={}, timeout=6)
+            if res.status_code == 200:
+                joined_names.append(short_name)
+                logger.info("User %s auto-joined %s (%s)", user.get("discord_username"), short_name, code)
+            elif res.status_code == 429:
+                retry_after = res.json().get("retry_after", 2)
+                await asyncio.sleep(retry_after)
+                res_retry = requests.post(f"https://discord.com/api/v9/invites/{code}", headers=headers, json={}, timeout=6)
+                if res_retry.status_code == 200:
+                    joined_names.append(short_name)
+                    logger.info("User %s auto-joined %s on retry (%s)", user.get("discord_username"), short_name, code)
+                else:
+                    t_fail = dict(t)
+                    t_fail["reason"] = "Rate limited by Discord"
+                    failed_targets.append(t_fail)
+            else:
+                err_text = ""
+                try:
+                    err_data = res.json()
+                    if "captcha_key" in err_data:
+                        err_text = "Captcha verification required"
+                    else:
+                        err_text = err_data.get("message", f"HTTP {res.status_code}")
+                except Exception:
+                    err_text = f"HTTP {res.status_code}"
+                t_fail = dict(t)
+                t_fail["reason"] = err_text
+                failed_targets.append(t_fail)
+                logger.warning("User %s failed to auto-join %s: %s", user.get("discord_username"), short_name, err_text)
+        except Exception as exc:
+            t_fail = dict(t)
+            t_fail["reason"] = str(exc)
+            failed_targets.append(t_fail)
+            logger.warning("Error auto-joining %s for %s: %s", short_name, user.get("discord_username"), exc)
+
+        await asyncio.sleep(1.0)
+
+    USER_GUILDS_CACHE.pop(str(user.get("discord_id", "")), None)
+    sniper.rebuild_eligible_cache()
+    return joined_names, failed_targets
+
+
+def build_autojoin_result_embed(uname: str, joined_names: list[str], failed_targets: list[dict]) -> tuple[discord.Embed, discord.ui.View | None]:
+    if not failed_targets:
+        box = make_box("ᴀᴜᴛᴏ-ᴊᴏɪɴ ᴅɪsᴘᴀᴛᴄʜ", [
+            ("STATUS", "ALL TARGET SERVERS JOINED"),
+            ("OPERATOR", f"@{uname}"),
+            ("VERIFIED", f"{len(joined_names)} SERVERS SUCCESSFULLY JOINED"),
+            ("READY", "ALL QUEUES ARMED FOR AUTO-SNIPING"),
+        ])
+        embed = discord.Embed(
+            title="AUTO-JOIN : SUCCESS",
+            description=box + "\n\nAll missing servers were joined automatically! Your account is now fully armed for auto-sniping.",
+            color=0x2ECC71,
+        )
+        embed.set_footer(text="AERIX QUEUE ENGINE | ONE-CLICK SERVER JOIN")
+        return embed, None
+    else:
+        rows = [
+            ("STATUS", f"{len(joined_names)} JOINED / {len(failed_targets)} MANUAL"),
+            ("OPERATOR", f"@{uname}"),
+        ]
+        if joined_names:
+            rows.append(("JOINED", ", ".join(joined_names[:5])))
+        for ft in failed_targets[:4]:
+            rows.append((ft.get("short_name", "SERVER"), ft.get("reason", "Manual link below")))
+        box = make_box("ᴀᴜᴛᴏ-ᴊᴏɪɴ ᴅɪsᴘᴀᴛᴄʜ", rows)
+        embed = discord.Embed(
+            title="AUTO-JOIN : PARTIAL / ACTION REQUIRED",
+            description=box + "\n\nSome servers require manual verification (e.g. Discord captcha). Click the buttons below to finish joining them!",
+            color=0xF39C12,
+        )
+        embed.set_footer(text="AERIX QUEUE ENGINE | ONE-CLICK SERVER JOIN")
+        view = MissingServersView(failed_targets)
+        return embed, view
+
+
+class AutoJoinAllButton(discord.ui.Button):
+    def __init__(self, user_mgr: UserManager = None, sniper: MultiUserSniperEngine = None, missing_targets: list[dict] = None):
+        super().__init__(
+            label="[ ⚡ AUTO-JOIN ALL MISSING ]",
+            style=discord.ButtonStyle.success,
+            custom_id="btn:autojoin_all_missing",
+            row=0
+        )
+        self.user_mgr = user_mgr
+        self.sniper = sniper
+        self.missing_targets = missing_targets
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        user_mgr = self.user_mgr or GLOBAL_USER_MGR
+        sniper = self.sniper or GLOBAL_SNIPER
+
+        uid = str(interaction.user.id)
+        u = user_mgr.get_user(uid) if user_mgr else None
+        if not u:
+            embed = build_unregistered_embed()
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        targets_to_join = self.missing_targets or (get_user_missing_targets(u, sniper, force_refresh=True) if sniper else [])
+        if not targets_to_join:
+            box = make_box("sᴇʀᴠᴇʀ ᴍᴇᴍʙᴇʀsʜɪᴘ", [
+                ("STATUS", "100% COMPLETE"),
+                ("OPERATOR", f"@{u['discord_username']}"),
+                ("SERVERS", "ALL 16 QUEUE SERVERS JOINED & VERIFIED"),
+            ])
+            embed = discord.Embed(title="SERVER MEMBERSHIP : VERIFIED", description=box, color=0x2ECC71)
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        joined_names, failed_targets = await execute_auto_join_for_user(u, sniper, targets_to_join)
+        embed, view = build_autojoin_result_embed(u["discord_username"], joined_names, failed_targets)
+        if view:
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.followup.send(embed=embed, ephemeral=True)
+
+
 class MissingServersView(discord.ui.View):
-    def __init__(self, missing_targets: list[dict]):
+    def __init__(self, missing_targets: list[dict], user_mgr: UserManager = None, sniper: MultiUserSniperEngine = None):
         super().__init__(timeout=None)
-        for t in missing_targets:
+        self.user_mgr = user_mgr or GLOBAL_USER_MGR
+        self.sniper = sniper or GLOBAL_SNIPER
+        self.missing_targets = missing_targets
+
+        # Add the Auto-Join All Missing button at row 0
+        self.add_item(AutoJoinAllButton(self.user_mgr, self.sniper, missing_targets))
+
+        # Add direct link buttons for up to 19 servers (leaving room for auto-join button)
+        for idx, t in enumerate(missing_targets[:19]):
             url = t.get("invite_url") or DEFAULT_INVITES.get(str(t.get("guild_id", "")), "https://discord.gg/mctiers")
             short_name = t.get("short_name") or get_queue_short_name(t)
+            row = (idx // 5) + 1  # Rows 1, 2, 3, 4
+            if row > 4:
+                break
             self.add_item(discord.ui.Button(
                 label=f"[ JOIN {short_name} ]",
                 url=url,
-                style=discord.ButtonStyle.link
+                style=discord.ButtonStyle.link,
+                row=row
             ))
+
 
 
 def build_missing_servers_embed(uname: str, missing_targets: list[dict]) -> tuple[discord.Embed, discord.ui.View | None]:
@@ -1357,6 +1516,35 @@ class QueueControlPanelView(discord.ui.View):
         embed = build_help_embed(interaction.guild, self.config)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @discord.ui.button(label="[ JOIN ALL ]", style=discord.ButtonStyle.success, custom_id="panel:joinall", row=1)
+    async def joinall_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        u = self.user_mgr.get_user(uid)
+        if not u:
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [("STATUS", "UNREGISTERED"), ("ACTION", "CLICK [ REGISTER ] TO LINK ACCOUNT")])
+            embed = discord.Embed(title="OPERATOR TELEMETRY : NOT FOUND", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        missing = get_user_missing_targets(u, self.sniper, force_refresh=True)
+        if not missing:
+            box = make_box("sᴇʀᴠᴇʀ ᴍᴇᴍʙᴇʀsʜɪᴘ", [
+                ("STATUS", "100% COMPLETE"),
+                ("OPERATOR", f"@{u['discord_username']}"),
+                ("SERVERS", "ALL 16 QUEUE SERVERS JOINED & VERIFIED"),
+            ])
+            embed = discord.Embed(title="SERVER MEMBERSHIP : VERIFIED", description=box, color=0x2ECC71)
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        joined_names, failed_targets = await execute_auto_join_for_user(u, self.sniper, missing)
+        embed, view = build_autojoin_result_embed(u["discord_username"], joined_names, failed_targets)
+        if view:
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.followup.send(embed=embed, ephemeral=True)
+
     @discord.ui.button(label="[ TELEMETRY ]", style=discord.ButtonStyle.secondary, custom_id="panel:status", row=1)
     async def status_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         uid = str(interaction.user.id)
@@ -1729,6 +1917,10 @@ def build_queues_embed(sniper: MultiUserSniperEngine) -> discord.Embed:
 
 
 def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSniperEngine, intents: discord.Intents = None) -> commands.Bot:
+    global GLOBAL_USER_MGR, GLOBAL_SNIPER
+    GLOBAL_USER_MGR = user_mgr
+    GLOBAL_SNIPER = sniper
+
     if intents is None:
         intents = discord.Intents.default()
         intents.message_content = False
@@ -2203,6 +2395,33 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
             await interaction.response.send_message(embed=embed, ephemeral=True)
         logger.info("User %s updated selected queue to %s", u["discord_username"], val)
 
+    @bot.tree.command(name="joinall", description="Auto-join all monitored tier testing queue Discord servers you haven't joined")
+    async def slash_joinall(interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        u = user_mgr.get_user(uid)
+        if not u:
+            await interaction.response.send_message(embed=build_unregistered_embed(), ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        missing = get_user_missing_targets(u, sniper, force_refresh=True)
+        if not missing:
+            box = make_box("sᴇʀᴠᴇʀ ᴍᴇᴍʙᴇʀsʜɪᴘ", [
+                ("STATUS", "100% COMPLETE"),
+                ("OPERATOR", f"@{u['discord_username']}"),
+                ("SERVERS", "ALL 16 QUEUE SERVERS JOINED & VERIFIED"),
+            ])
+            embed = discord.Embed(title="SERVER MEMBERSHIP : VERIFIED", description=box, color=0x2ECC71)
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        joined_names, failed_targets = await execute_auto_join_for_user(u, sniper, missing)
+        embed, view = build_autojoin_result_embed(u["discord_username"], joined_names, failed_targets)
+        if view:
+            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.followup.send(embed=embed, ephemeral=True)
+
     @bot.tree.command(name="invites", description="View official invite links for all monitored queue Discord servers")
     async def slash_invites(interaction: discord.Interaction):
         embed, view = build_invites_embed(sniper)
@@ -2504,6 +2723,34 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
             await ctx.send(embed=embed)
         else:
             await ctx.send(embed=build_unregistered_embed())
+
+    @bot.command(name="joinall", aliases=["autojoin", "joinservers"])
+    async def joinall_prefix_cmd(ctx):
+        """Auto-join all monitored queue Discord servers using your linked token."""
+        uid = str(ctx.author.id)
+        u = user_mgr.get_user(uid)
+        if not u:
+            await ctx.send(embed=build_unregistered_embed())
+            return
+
+        status_msg = await ctx.send("`[AUTONOMOUS ENGINE]` Inspecting missing server memberships and initiating auto-join...")
+        missing = get_user_missing_targets(u, sniper, force_refresh=True)
+        if not missing:
+            box = make_box("sᴇʀᴠᴇʀ ᴍᴇᴍʙᴇʀsʜɪᴘ", [
+                ("STATUS", "100% COMPLETE"),
+                ("OPERATOR", f"@{u['discord_username']}"),
+                ("SERVERS", "ALL 16 QUEUE SERVERS JOINED & VERIFIED"),
+            ])
+            embed = discord.Embed(title="SERVER MEMBERSHIP : VERIFIED", description=box, color=0x2ECC71)
+            await status_msg.edit(content=None, embed=embed)
+            return
+
+        joined_names, failed_targets = await execute_auto_join_for_user(u, sniper, missing)
+        embed, view = build_autojoin_result_embed(u["discord_username"], joined_names, failed_targets)
+        if view:
+            await status_msg.edit(content=None, embed=embed, view=view)
+        else:
+            await status_msg.edit(content=None, embed=embed)
 
     @bot.command(name="invites", aliases=["servers", "links"])
     async def invites_prefix_cmd(ctx):
