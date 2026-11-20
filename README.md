@@ -119,8 +119,93 @@ AERIX QUEUE INFRASTRUCTURE · REFERENCE MANUAL
 
 ---
 
-## Configuration Files
+## Open Source Setup & Deployment Guide
 
-- **Bot Config**: [/root/quea-joiner-bot/config.json](file:///root/quea-joiner-bot/config.json)
-- **Linked Accounts Database**: [/root/quea-joiner-bot/users.json](file:///root/quea-joiner-bot/users.json)
-- **Live Logs**: [/root/quea-joiner-bot/bot.log](file:///root/quea-joiner-bot/bot.log)
+### 1. Prerequisites
+- Linux, macOS, or Windows
+- Python 3.10 or higher
+- Git
+
+### 2. Create Your Discord Bot
+1. Navigate to the Discord Developer Portal at `https://discord.com/developers/applications`
+2. Click **New Application** and enter a name (e.g. `Aerix Quea`).
+3. Under the **Bot** tab:
+   - Click **Reset Token** to copy your **Bot Token**.
+   - Under **Privileged Gateway Intents**, enable:
+     - **Message Content Intent**
+     - **Server Members Intent**
+4. Under the **OAuth2 -> URL Generator** tab:
+   - Select Scopes: `bot`, `applications.commands`
+   - Select Bot Permissions: `Send Messages`, `Embed Links`, `Read Message History`, `Use Slash Commands`, `Attach Files`
+5. Open the generated URL in your browser to invite the bot to your Discord server.
+
+### 3. Installation
+Clone the repository and install the dependencies:
+```bash
+git clone https://github.com/Bihariaayu/aerix-queue-sniper.git
+cd aerix-queue-sniper
+pip install -r requirements.txt
+```
+
+### 4. Configuration
+Create your local configuration by copying the example template:
+```bash
+cp config.example.json config.json
+```
+Edit `config.json` and insert your credentials:
+- `bot_token`: Your Discord Bot Token from Step 2.
+- `client_id`: Your Discord Application Client ID.
+- `owner_id`: Your Discord User ID.
+- `prefix`: Default prefix (default: `q?`).
+
+All 16 tier queues (9 MCTiers + 7 PvPTiers) are pre-configured in `config.example.json`.
+
+### 5. Running the Bot
+Launch the bot directly:
+```bash
+python3 main.py
+```
+Or use the startup script:
+```bash
+chmod +x run.sh
+./run.sh
+```
+
+### 6. Linux 24/7 Background Service (systemd)
+To keep the sniper running continuously on a Linux server or VPS:
+```bash
+sudo tee /etc/systemd/system/quea-joiner-bot.service > /dev/null << 'EOF'
+[Unit]
+Description=Aerix Queue Joiner Discord Bot
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/quea-joiner-bot
+ExecStart=/usr/bin/python3 -u /root/quea-joiner-bot/main.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable quea-joiner-bot.service
+sudo systemctl start quea-joiner-bot.service
+```
+
+Check service status anytime:
+```bash
+sudo systemctl status quea-joiner-bot.service
+tail -f bot.log
+```
+
+---
+
+## Security & Architecture
+
+- **Zero-Exposure Credential Storage**: Account tokens provided by users through ephemeral Discord modals are kept locally in `users.json` on your host and never broadcasted to chat or third parties.
+- **Git Protection**: `.gitignore` strictly excludes `config.json`, `users.json`, and all `.log` files so private tokens are never committed or pushed to GitHub.
+- **Always Keep Secrets Safe**: Never share or commit your live `config.json` or `users.json`.
