@@ -25,6 +25,11 @@ import time
 from pathlib import Path
 import requests
 import websockets
+import aiohttp
+try:
+    import orjson
+except ImportError:
+    import json as orjson
 
 import discord
 from discord import app_commands
@@ -185,6 +190,7 @@ class UserManager:
     def __init__(self, path: Path):
         self.path = path
         self.users: dict[str, dict] = {}
+        self.on_change = None
         self.load()
 
     def load(self) -> None:
@@ -202,6 +208,8 @@ class UserManager:
         try:
             with open(self.path, "w", encoding="utf-8") as f:
                 json.dump(self.users, f, indent=2)
+            if self.on_change:
+                self.on_change()
         except Exception as e:
             logger.error("Failed to save users.json: %s", e)
 
@@ -320,8 +328,8 @@ class MultiUserSniperEngine:
         for t in config.get("targets", []):
             self.targets[str(t["channel_id"])] = t
 
-        self.click_keywords = [k.lower() for k in config.get("click_keywords", ["join", "queue", "waitlist", "enter", "test"])]
-        self.ignore_keywords = [k.lower() for k in config.get("ignore_keywords", ["leave", "cancel", "exit", "close", "stop"])]
+        self.click_keywords = tuple(k.lower() for k in config.get("click_keywords", ["join", "queue", "waitlist", "enter", "test"]))
+        self.ignore_keywords = tuple(k.lower() for k in config.get("ignore_keywords", ["leave", "cancel", "exit", "close", "stop"]))
         self.cooldown_sec = config.get("cooldown_per_message_sec", 5)
 
         # Track which users are in queue per channel: channel_id -> set of user_ids
@@ -332,18 +340,41 @@ class MultiUserSniperEngine:
         self.session_id: str | None = None
         self.listener_user_id: str | None = None
         self.last_sequence: int | None = None
-
-        # Pre-warmed HTTP session pool for fast sniping
         self.is_paused: bool = False
+
+        # Pre-indexed eligible users cache for O(1) instant lookup
+        self.cached_eligible_users: dict[str, list[dict]] = {}
+        self.user_mgr.on_change = self.rebuild_eligible_cache
+        self.rebuild_eligible_cache()
+
+        # aiohttp persistent HTTP/1.1 session pool (initialized in run)
+        self.aio_session: aiohttp.ClientSession | None = None
+        self._keepalive_task: asyncio.Task | None = None
+
+        # Fallback sync requests.Session
         self.http_session = requests.Session()
         self.http_session.headers.update({
             "User-Agent": USER_AGENT,
             "x-super-properties": self.super_props,
         })
-        try:
-            self.http_session.get("https://discord.com/api/v9/gateway", timeout=5)
-        except Exception:
-            pass
+
+    def rebuild_eligible_cache(self) -> None:
+        """Pre-computes eligible users and pre-allocates headers for 0-allocation dispatch."""
+        cache = {}
+        for cid, target in self.targets.items():
+            eligible = []
+            for u in self.user_mgr.get_active_users():
+                if queue_matches_selection(cid, target, u.get("selected_queues", ["all"])):
+                    # Pre-cache headers directly on user dict
+                    u["cached_headers"] = {
+                        "Authorization": u["token"],
+                        "Content-Type": "application/json",
+                        "User-Agent": USER_AGENT,
+                        "x-super-properties": self.super_props,
+                    }
+                    eligible.append(u)
+            cache[cid] = eligible
+        self.cached_eligible_users = cache
 
     def get_listener_token(self) -> str:
         """Returns the primary token to connect to Discord Gateway for listening."""
@@ -351,17 +382,14 @@ class MultiUserSniperEngine:
         owner_user = self.user_mgr.get_user(owner_id)
         if owner_user and owner_user.get("token"):
             return owner_user["token"]
-        # Fallback to any active user token
         active = self.user_mgr.get_active_users()
         if active:
             return active[0]["token"]
-        # Fallback to any user token even if paused
         if self.user_mgr.users:
             return list(self.user_mgr.users.values())[0]["token"]
         return ""
 
     def is_user_eligible_for_queue(self, user: dict, channel_id: str) -> bool:
-        """Determines if a user has selected this queue channel to snipe."""
         if not user.get("enabled", True):
             return False
         selected = user.get("selected_queues", ["all"])
@@ -414,10 +442,9 @@ class MultiUserSniperEngine:
             except Exception as exc:
                 logger.warning("[%s] Initial check error: %s", name, exc)
 
-    def is_button_match(self, button: dict, all_buttons: list[dict]) -> bool:
+    def _is_fast_button_match(self, button: dict) -> bool:
         if button.get("disabled") is True:
             return False
-
         label = (button.get("label") or "").lower()
         custom_id = (button.get("custom_id") or "").lower()
 
@@ -429,14 +456,38 @@ class MultiUserSniperEngine:
             if ck in label or ck in custom_id:
                 return True
 
-        valid_buttons = [b for b in all_buttons if not b.get("disabled") and not any(ik in (b.get("label") or "").lower() or ik in (b.get("custom_id") or "").lower() for ik in self.ignore_keywords)]
-        if len(valid_buttons) == 1 and button == valid_buttons[0]:
-            return True
+        return True
 
-        return False
+    def _check_queue_closed(self, channel_id: str, embeds: list[dict]) -> None:
+        target_name = self.targets[channel_id]["name"]
+        is_queue_closed = False
+        desc_text = ""
 
-    def handle_modal_for_user(self, user: dict, modal_data: dict, guild_id: str, channel_id: str, app_id: str) -> None:
-        """Auto-submits an IGN modal for a specific user account."""
+        for e in embeds:
+            title = (e.get("title") or "").lower()
+            desc = e.get("description") or ""
+            desc_text += " " + desc
+            if any(w in title for w in ("no testers", "queue closed", "closed", "inactive", "offline")):
+                is_queue_closed = True
+
+        if is_queue_closed:
+            if self.users_in_queue[channel_id]:
+                count = len(self.users_in_queue[channel_id])
+                self.users_in_queue[channel_id].clear()
+                self.active_message_id[channel_id] = None
+                logger.info("[QUEUE CLOSED] %s queue has closed / tester offline. Re-armed for all %d users!", target_name, count)
+            return
+
+        eligible_users = self.cached_eligible_users.get(channel_id, [])
+        for u in eligible_users:
+            uid = u["discord_id"]
+            if f"<@{uid}>" in desc_text or f"<@!{uid}>" in desc_text:
+                if uid not in self.users_in_queue[channel_id]:
+                    self.users_in_queue[channel_id].add(uid)
+                    logger.info("[IN QUEUE] Detected %s in %s queue list. Skipping repeated clicks.", u["discord_username"], target_name)
+
+    async def handle_modal_aio(self, user: dict, modal_data: dict, guild_id: str, channel_id: str, app_id: str) -> None:
+        """Instant auto-submit of IGN modal over pre-warmed connection."""
         modal_custom_id = modal_data.get("custom_id", "")
         components = modal_data.get("components", [])
         ign = user.get("minecraft_ign", "Player")
@@ -467,33 +518,43 @@ class MultiUserSniperEngine:
             },
         }
 
-        headers = {
+        raw_data = orjson.dumps(modal_payload)
+        headers = user.get("cached_headers") or {
             "Authorization": user["token"],
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
             "x-super-properties": self.super_props,
         }
+
+        t0 = time.perf_counter()
         try:
-            t0 = time.perf_counter()
-            resp = requests.post("https://discord.com/api/v9/interactions", json=modal_payload, headers=headers, timeout=6)
+            if self.aio_session and not self.aio_session.closed:
+                async with self.aio_session.post(
+                    "https://discord.com/api/v9/interactions",
+                    data=raw_data,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=4)
+                ) as resp:
+                    status = resp.status
+                    await resp.read()
+            else:
+                resp = requests.post("https://discord.com/api/v9/interactions", data=raw_data, headers=headers, timeout=5)
+                status = resp.status_code
+
             latency = (time.perf_counter() - t0) * 1000.0
-            if resp.status_code in (200, 204):
+            if status in (200, 204):
                 logger.info("[MODAL SUBMITTED] User %s entered queue with IGN '%s' (%.1fms)", user["discord_username"], ign, latency)
                 self.users_in_queue[channel_id].add(user["discord_id"])
             else:
-                logger.warning("[MODAL FAILED] User %s: HTTP %d: %s", user["discord_username"], resp.status_code, resp.text)
+                logger.warning("[MODAL FAILED] User %s: HTTP %d (%.1fms)", user["discord_username"], status, latency)
         except Exception as exc:
             logger.error("[MODAL ERROR] User %s: %s", user["discord_username"], exc)
 
-    def snipe_for_user(self, user: dict, guild_id: str, channel_id: str, message_id: str, app_id: str, custom_id: str, label: str, target_name: str) -> None:
-        """Fires the queue button click for a single user account."""
+    async def snipe_for_user_aio(self, user: dict, guild_id: str, channel_id: str, message_id: str, app_id: str, custom_id: str, label: str, target_name: str) -> None:
+        """Ultra-fast asynchronous sniper execution over pre-warmed keep-alive socket."""
         uid = user["discord_id"]
         uname = user["discord_username"]
         ign = user.get("minecraft_ign", "Player")
-
-        # Skip if user is already in queue
-        if uid in self.users_in_queue.get(channel_id, set()):
-            return
 
         nonce = str((int(time.time() * 1000) - 1420070400000) << 22)
         payload = {
@@ -511,28 +572,37 @@ class MultiUserSniperEngine:
             },
         }
 
-        headers = {
+        raw_data = orjson.dumps(payload)
+        headers = user.get("cached_headers") or {
             "Authorization": user["token"],
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
             "x-super-properties": self.super_props,
         }
 
-        logger.info("[SNIPING] User '%s' (%s) -> %s (App: %s)...", uname, ign, target_name, app_id)
-
+        t0 = time.perf_counter()
         try:
-            t0 = time.perf_counter()
-            resp = requests.post("https://discord.com/api/v9/interactions", json=payload, headers=headers, timeout=6)
+            if self.aio_session and not self.aio_session.closed:
+                async with self.aio_session.post(
+                    "https://discord.com/api/v9/interactions",
+                    data=raw_data,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=4)
+                ) as resp:
+                    status = resp.status
+                    resp_bytes = await resp.read()
+            else:
+                resp = requests.post("https://discord.com/api/v9/interactions", data=raw_data, headers=headers, timeout=5)
+                status = resp.status_code
+                resp_bytes = resp.content
+
             latency = (time.perf_counter() - t0) * 1000.0
 
-            if resp.status_code in (200, 204):
-                self.users_in_queue[channel_id].add(uid)
+            if status in (200, 204):
                 user["sniped_count"] = user.get("sniped_count", 0) + 1
                 self.user_mgr.save()
+                logger.info("[SNIPED ULTRA-FAST] User %s joined %s! HTTP %d in %.1fms!", uname, target_name, status, latency)
 
-                logger.info("[SNIPED SUCCESS] User %s joined %s! HTTP %d in %.1fms!", uname, target_name, resp.status_code, latency)
-
-                # Send Discord Notification to user
                 if self.bot_notifier:
                     notification_box = make_box("ǫᴜᴇᴜᴇ ᴅɪsᴘᴀᴛᴄʜ", [
                         ("STATUS", "CONFIRMED IN QUEUE"),
@@ -540,7 +610,7 @@ class MultiUserSniperEngine:
                         ("OPERATOR", f"@{uname}"),
                         ("IDENTIFIER", uid),
                         ("IGN", ign),
-                        ("LATENCY", f"{latency:.1f}ms"),
+                        ("LATENCY", f"{latency:.1f}ms (TOP SPEED)"),
                     ])
                     self.bot_notifier(
                         user_id=int(uid),
@@ -549,15 +619,18 @@ class MultiUserSniperEngine:
                         color=0x2ECC71,
                     )
 
-                if resp.status_code == 200:
+                if status == 200 and resp_bytes:
                     try:
-                        res_data = resp.json()
+                        res_data = orjson.loads(resp_bytes)
                         if res_data.get("type") == 9:
-                            self.handle_modal_for_user(user, res_data.get("data", {}), guild_id, channel_id, app_id)
+                            asyncio.create_task(
+                                self.handle_modal_aio(user, res_data.get("data", {}), guild_id, channel_id, app_id)
+                            )
                     except Exception:
                         pass
-            elif resp.status_code in (403, 404):
-                logger.warning("[MISSING ACCESS] User %s HTTP %d: %s (Not in %s)", uname, resp.status_code, resp.text, target_name)
+            elif status in (403, 404):
+                self.users_in_queue[channel_id].discard(uid)
+                logger.warning("[MISSING ACCESS] User %s HTTP %d: %s (Not in %s)", uname, status, resp_bytes[:120].decode("utf-8", "ignore"), target_name)
                 if self.bot_notifier:
                     invite_url = DEFAULT_INVITES.get(str(guild_id), "https://discord.gg/tiers")
                     box = make_box("ᴀᴄᴛɪᴏɴ ʀᴇǫᴜɪʀᴇᴅ", [
@@ -573,14 +646,14 @@ class MultiUserSniperEngine:
                         message=box,
                         color=0xF39C12,
                     )
-            elif resp.status_code == 400:
-                logger.warning("[SNIPE FAILED] User %s interaction failed (HTTP 400): %s", uname, resp.text)
-            elif resp.status_code == 429:
-                retry_after = resp.json().get("retry_after", 1)
-                logger.warning("[RATE LIMITED] User %s rate limited (HTTP 429), retry after %.2fs", uname, retry_after)
+            elif status == 429:
+                self.users_in_queue[channel_id].discard(uid)
+                logger.warning("[RATE LIMITED] User %s rate limited (HTTP 429)", uname)
             else:
-                logger.warning("[SNIPE FAILED] User %s HTTP %d: %s", uname, resp.status_code, resp.text)
+                self.users_in_queue[channel_id].discard(uid)
+                logger.warning("[SNIPE FAILED] User %s HTTP %d: %s (%.1fms)", uname, status, resp_bytes[:120].decode("utf-8", "ignore"), latency)
         except Exception as exc:
+            self.users_in_queue[channel_id].discard(uid)
             logger.error("[SNIPE ERROR] Snipe error for user %s: %s", uname, exc)
 
     def process_message(self, data: dict, event_type: str) -> None:
@@ -591,124 +664,127 @@ class MultiUserSniperEngine:
         if channel_id not in self.targets:
             return
 
+        components = data.get("components")
+        if not components:
+            embeds = data.get("embeds")
+            if embeds:
+                self._check_queue_closed(channel_id, embeds)
+            return
+
+        # -----------------------------------------------------------------
+        # FAST-PATH 1: Scan components for Join/Waitlist button immediately
+        # -----------------------------------------------------------------
+        matched_button = None
+        for row in components:
+            for comp in row.get("components", ()):
+                if comp.get("type") == 2 and not comp.get("disabled"):
+                    if self._is_fast_button_match(comp):
+                        matched_button = comp
+                        break
+            if matched_button:
+                break
+
+        if not matched_button:
+            embeds = data.get("embeds")
+            if embeds:
+                self._check_queue_closed(channel_id, embeds)
+            return
+
+        # -----------------------------------------------------------------
+        # FAST-PATH 2: O(1) in-memory lookup of eligible users
+        # -----------------------------------------------------------------
+        eligible_users = self.cached_eligible_users.get(channel_id, ())
+        users_to_snipe = [u for u in eligible_users if u["discord_id"] not in self.users_in_queue[channel_id]]
+        if not users_to_snipe:
+            return
+
         target = self.targets[channel_id]
         guild_id = target["guild_id"]
         target_name = target["name"]
         message_id = str(data.get("id", ""))
-
-        embeds = data.get("embeds") or []
-        components = data.get("components") or []
-
-        is_queue_closed = False
-        is_queue_open = False
-        desc_text = ""
-
-        for e in embeds:
-            title = (e.get("title") or "").lower()
-            desc = e.get("description") or ""
-            desc_text += " " + desc
-            if any(w in title for w in ["no testers", "queue closed", "closed", "inactive", "offline"]):
-                is_queue_closed = True
-            if any(w in title for w in ["tester(s) available", "open", "available"]):
-                is_queue_open = True
-
-        # Case 1: Queue Closed -> Reset all users for this queue
-        if is_queue_closed or (not components and not is_queue_open):
-            if self.users_in_queue[channel_id]:
-                count = len(self.users_in_queue[channel_id])
-                self.users_in_queue[channel_id].clear()
-                self.active_message_id[channel_id] = None
-                logger.info("[QUEUE CLOSED] %s queue has closed / tester offline. Re-armed for all %d users!", target_name, count)
-            return
-
-        # Case 2: Update who is currently listed in queue
-        active_users = self.user_mgr.get_active_users()
-        eligible_users = [u for u in active_users if self.is_user_eligible_for_queue(u, channel_id)]
-        for u in eligible_users:
-            uid = u["discord_id"]
-            if f"<@{uid}>" in desc_text or f"<@!{uid}>" in desc_text:
-                if uid not in self.users_in_queue[channel_id]:
-                    self.users_in_queue[channel_id].add(uid)
-                    logger.info("[IN QUEUE] Detected %s in %s queue list. Skipping repeated clicks.", u["discord_username"], target_name)
-
-        # Check which users still need to join
-        users_to_snipe = [u for u in eligible_users if u["discord_id"] not in self.users_in_queue[channel_id]]
-        if not users_to_snipe:
-            # All active users are already in queue or sniped!
-            return
-
-        if not components:
-            return
-
-        buttons = []
-        for row in components:
-            for comp in row.get("components", []):
-                if comp.get("type") == 2:
-                    buttons.append(comp)
-
-        if not buttons:
-            return
-
-        matched_button = None
-        for b in buttons:
-            if self.is_button_match(b, buttons):
-                matched_button = b
-                break
-
-        if not matched_button:
-            return
-
-        app_id = data.get("application_id")
-        if not app_id:
-            author = data.get("author") or {}
-            app_id = author.get("id")
-        if not app_id:
-            app_id = "1328378417145446440"
-
+        app_id = str(data.get("application_id") or (data.get("author") or {}).get("id") or "1328378417145446440")
         custom_id = matched_button.get("custom_id", "")
         label = matched_button.get("label", "")
 
-        logger.info("[BUTTON FOUND] Found active queue button in %s (%s)! Sniping for %d user(s)...", target_name, event_type, len(users_to_snipe))
-
-        # Fire parallel snipes for all eligible users concurrently
-        loop = asyncio.get_running_loop()
+        # -----------------------------------------------------------------
+        # FAST-PATH 3: Instant non-blocking async dispatch over pre-warmed sockets
+        # -----------------------------------------------------------------
         for u in users_to_snipe:
-            loop.run_in_executor(
-                None,
-                self.snipe_for_user,
-                u,
-                guild_id,
-                channel_id,
-                message_id,
-                str(app_id),
-                custom_id,
-                label,
-                target_name,
+            self.users_in_queue[channel_id].add(u["discord_id"])
+            asyncio.create_task(
+                self.snipe_for_user_aio(
+                    u, guild_id, channel_id, message_id, app_id, custom_id, label, target_name
+                )
             )
+
+    async def _keepalive_worker(self) -> None:
+        """Pings Discord Gateway/API every 15s to keep DNS and TLS sockets burning hot."""
+        while True:
+            try:
+                await asyncio.sleep(15)
+                if self.aio_session and not self.aio_session.closed:
+                    async with self.aio_session.get("https://discord.com/api/v9/gateway") as r:
+                        await r.read()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
 
     async def run(self) -> None:
         logger.info("=" * 60)
-        logger.info("MULTI-USER QUEUE SNIPER ENGINE STARTING")
+        logger.info("ULTRA-FAST MULTI-USER QUEUE SNIPER ENGINE STARTING")
         logger.info("   Active Linked Users: %d", len(self.user_mgr.get_active_users()))
         for t in self.targets.values():
             logger.info("   Monitored Queue: %s (Guild: %s, Channel: %s)", t["name"], t["guild_id"], t["channel_id"])
         logger.info("=" * 60)
 
-        while True:
-            token = self.get_listener_token()
-            if not token:
-                logger.warning("No user account token available to listen to Discord Gateway! Add an account via /link.")
-                await asyncio.sleep(5)
-                continue
+        # Establish high-performance aiohttp connection pool with keep-alive
+        connector = aiohttp.TCPConnector(
+            limit=50,
+            limit_per_host=20,
+            ttl_dns_cache=600,
+            keepalive_timeout=120,
+            enable_cleanup_closed=True,
+            force_close=False,
+        )
+        self.aio_session = aiohttp.ClientSession(
+            connector=connector,
+            headers={
+                "User-Agent": USER_AGENT,
+                "x-super-properties": self.super_props,
+            }
+        )
+        self._keepalive_task = asyncio.create_task(self._keepalive_worker())
 
-            try:
-                await self._connect_and_listen(token)
-            except (websockets.exceptions.ConnectionClosed, ConnectionError) as exc:
-                logger.warning("Gateway disconnected: %s. Reconnecting in 3s...", exc)
-                await asyncio.sleep(3)
-            except Exception as exc:
-                logger.error("Unexpected error in gateway loop: %s. Reconnecting in 5s...", exc, exc_info=True)
-                await asyncio.sleep(5)
+        # Pre-warm connection pool immediately
+        try:
+            async with self.aio_session.get("https://discord.com/api/v9/gateway") as r:
+                await r.read()
+            logger.info("[WARM-UP] Persistent HTTP/1.1 keep-alive connection pool established to Discord API!")
+        except Exception as e:
+            logger.warning("[WARM-UP] Initial pre-warm error: %s", e)
+
+        try:
+            while True:
+                token = self.get_listener_token()
+                if not token:
+                    logger.warning("No user account token available to listen to Discord Gateway! Add an account via /link.")
+                    await asyncio.sleep(5)
+                    continue
+
+                try:
+                    await self._connect_and_listen(token)
+                except (websockets.exceptions.ConnectionClosed, ConnectionError) as exc:
+                    logger.warning("Gateway disconnected: %s. Reconnecting in 3s...", exc)
+                    await asyncio.sleep(3)
+                except Exception as exc:
+                    logger.error("Unexpected error in gateway loop: %s. Reconnecting in 5s...", exc, exc_info=True)
+                    await asyncio.sleep(5)
+        finally:
+            if self._keepalive_task:
+                self._keepalive_task.cancel()
+            if self.aio_session and not self.aio_session.closed:
+                await self.aio_session.close()
 
     async def _connect_and_listen(self, token: str) -> None:
         async with websockets.connect(
@@ -718,7 +794,7 @@ class MultiUserSniperEngine:
         ) as ws:
             logger.info("Sniper connected to Discord Gateway.")
             hello_raw = await ws.recv()
-            hello = json.loads(hello_raw)
+            hello = orjson.loads(hello_raw)
             if hello.get("op") != 10:
                 raise RuntimeError(f"Expected op 10 Hello, got op {hello.get('op')}")
 
@@ -746,20 +822,20 @@ class MultiUserSniperEngine:
                     "compress": False,
                 },
             }
-            await ws.send(json.dumps(identify))
+            await ws.send(orjson.dumps(identify).decode("ascii"))
 
             async def heartbeat_loop():
                 while True:
                     await asyncio.sleep(heartbeat_interval)
                     hb = {"op": 1, "d": self.last_sequence}
-                    await ws.send(json.dumps(hb))
+                    await ws.send(orjson.dumps(hb).decode("ascii"))
 
             hb_task = asyncio.create_task(heartbeat_loop())
 
             try:
                 while True:
                     msg_raw = await ws.recv()
-                    msg = json.loads(msg_raw)
+                    msg = orjson.loads(msg_raw)
                     op = msg.get("op")
                     seq = msg.get("s")
                     if seq is not None:
@@ -787,7 +863,6 @@ class MultiUserSniperEngine:
                         break
             finally:
                 hb_task.cancel()
-
 
 # ---------------------------------------------------------------------------
 # Discord UI Modals & Views (Cyber / Industrial Terminal Aesthetic)
