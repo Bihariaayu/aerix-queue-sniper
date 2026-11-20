@@ -1,0 +1,139 @@
+{
+  "bot_token": "YOUR_DISCORD_BOT_TOKEN_HERE",
+  "client_id": "YOUR_APPLICATION_CLIENT_ID_HERE",
+  "prefix": "q?",
+  "cmd_channels": {},
+  "owner_id": "YOUR_DISCORD_USER_ID_HERE",
+  "notify_channel_id": "",
+  "targets": [
+    {
+      "name": "Pot PvP (MCTiers AS/AU)",
+      "guild_id": "1317974023384334426",
+      "channel_id": "1317974027922309133",
+      "invite_url": "https://discord.gg/diamondpot",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "Mace PvP (MCTiers AS/AU)",
+      "guild_id": "1187058381849112606",
+      "channel_id": "1306853800547581963",
+      "invite_url": "https://discord.gg/mctiers",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "Sword PvP (MCTiers AS/AU)",
+      "guild_id": "1317975081976332338",
+      "channel_id": "1317975085470187623",
+      "invite_url": "https://discord.gg/swordtiers",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "SMP PvP (MCTiers AS/AU)",
+      "guild_id": "1224245679749206050",
+      "channel_id": "1224245683335462969",
+      "invite_url": "https://discord.gg/smptiers",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "UHC (MCTiers AS/AU)",
+      "guild_id": "1316948661384646767",
+      "channel_id": "1316948663095791623",
+      "invite_url": "https://discord.gg/XEJCMPJnNE",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "CPvP (MCTiers AS/AU)",
+      "guild_id": "898743810207653919",
+      "channel_id": "966229930708971580",
+      "invite_url": "https://discord.gg/cpvp",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "NPot (MCTiers AS/AU)",
+      "guild_id": "1317971630886227998",
+      "channel_id": "1317971632484126791",
+      "invite_url": "https://discord.gg/jf5xt84yXS",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "Axe & Shield (MCTiers AS/AU)",
+      "guild_id": "1317974470132240424",
+      "channel_id": "1317974473617707094",
+      "invite_url": "https://discord.gg/gcFsS69jbJ",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "Spear PvP (MCTiers AS/AU)",
+      "guild_id": "1561452195860185320",
+      "channel_id": "1561455837698990110",
+      "invite_url": "https://discord.gg/spearpvp",
+      "network": "MCTIERS"
+    },
+    {
+      "name": "Sword PvP (PvPTiers AS/OC)",
+      "guild_id": "513709294844117013",
+      "channel_id": "984399701904347197",
+      "invite_url": "https://discord.gg/tiers",
+      "network": "PVPTIERS"
+    },
+    {
+      "name": "SMP PvP (PvPTiers AS/OC)",
+      "guild_id": "981948043903533176",
+      "channel_id": "1059958212687839382",
+      "invite_url": "https://discord.gg/smppvp",
+      "network": "PVPTIERS"
+    },
+    {
+      "name": "Diamond SMP (PvPTiers AS/AU)",
+      "guild_id": "1257127206790889552",
+      "channel_id": "1306861190030299136",
+      "invite_url": "https://discord.gg/diasmp",
+      "network": "PVPTIERS"
+    },
+    {
+      "name": "Mace PvP (PvPTiers AS/OC)",
+      "guild_id": "1345939343448997908",
+      "channel_id": "1395704405977862144",
+      "invite_url": "https://discord.gg/macepvp",
+      "network": "PVPTIERS"
+    },
+    {
+      "name": "Axe & Shield (PvPTiers AS/OC)",
+      "guild_id": "896903597709754398",
+      "channel_id": "1060546468580184114",
+      "invite_url": "https://discord.gg/axe",
+      "network": "PVPTIERS"
+    },
+    {
+      "name": "NPot (PvPTiers AS/OC)",
+      "guild_id": "875309328607899658",
+      "channel_id": "1005941425793400863",
+      "invite_url": "https://discord.gg/neth",
+      "network": "PVPTIERS"
+    },
+    {
+      "name": "CPvP (PvPTiers AS/OC)",
+      "guild_id": "1333178700883034269",
+      "channel_id": "1333182374271254568",
+      "invite_url": "https://discord.gg/crystaltl",
+      "network": "PVPTIERS"
+    }
+  ],
+  "click_keywords": [
+    "join",
+    "queue",
+    "waitlist",
+    "enter",
+    "test"
+  ],
+  "ignore_keywords": [
+    "leave",
+    "cancel",
+    "exit",
+    "close",
+    "stop",
+    "info",
+    "rule"
+  ],
+  "cooldown_per_message_sec": 5
+}

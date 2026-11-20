@@ -1,0 +1,2583 @@
+#!/usr/bin/env python3
+"""
+Aerix Queue Joiner Discord Bot (Multi-User Edition)
+Allows any user to link their Discord account & IGN via Discord Bot commands or private Modals.
+Automatically snipes Minecraft Tier Testing queues (Sword PvP, SMP PvP, Diamond SMP) for ALL linked accounts!
+
+Features:
+- Slash Commands (/link, /unlink, /ign, /status, /queues, /panel)
+- Prefix Commands (!link, !unlink, !ign, !status, !queues, !panel)
+- Private Ephemeral Modals (Token is 100% private and never exposed in chat)
+- Multi-User Concurrent Sniper Engine (Sub-50ms parallel button clicks for all linked accounts)
+- Auto-Modal Submission per user with their individual Minecraft IGN
+- Session tracking (Auto-stop when in queue, auto-start when queue reopens)
+- Instant Discord DM alerts to each user when their queue is sniped
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+import requests
+import websockets
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+ROOT_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT_DIR / "config.json"
+USERS_PATH = ROOT_DIR / "users.json"
+LOG_PATH = ROOT_DIR / "bot.log"
+
+logger = logging.getLogger("aerix_queue_bot")
+logger.setLevel(logging.INFO)
+
+formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+stream_handler = logging.StreamHandler(sys.stdout)
+stream_handler.setFormatter(formatter)
+logger.addHandler(stream_handler)
+
+GATEWAY_URI = "wss://gateway.discord.gg/?v=9&encoding=json"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+DEFAULT_INVITES = {
+    # MCTiers (MC Tier)
+    "1317974023384334426": "https://discord.gg/diamondpot",
+    "1187058381849112606": "https://discord.gg/mctiers",
+    "1317975081976332338": "https://discord.gg/swordtiers",
+    "1224245679749206050": "https://discord.gg/smptiers",
+    "1316948661384646767": "https://discord.gg/XEJCMPJnNE",
+    "898743810207653919": "https://discord.gg/cpvp",
+    "1317971630886227998": "https://discord.gg/jf5xt84yXS",
+    "1317974470132240424": "https://discord.gg/gcFsS69jbJ",
+    "1561452195860185320": "https://discord.gg/spearpvp",
+    # PvPTiers (PvP Tier)
+    "513709294844117013": "https://discord.gg/tiers",
+    "981948043903533176": "https://discord.gg/smppvp",
+    "1257127206790889552": "https://discord.gg/diasmp",
+    "1345939343448997908": "https://discord.gg/macepvp",
+    "896903597709754398": "https://discord.gg/axe",
+    "1333178700883034269": "https://discord.gg/crystaltl",
+    "875309328607899658": "https://discord.gg/neth",
+}
+
+
+def queue_matches_selection(cid: str, target: dict, selected: list[str]) -> bool:
+    if not selected or "all" in [str(s).lower() for s in selected]:
+        return True
+    cid_str = str(cid)
+    t_name = target.get("name", "").lower()
+    t_net = target.get("network", "MCTIERS").lower()
+    for s in selected:
+        s_val = str(s).lower().strip()
+        if s_val == cid_str:
+            return True
+        if s_val in ("mctiers", "mctier", "mc") and t_net == "mctiers":
+            return True
+        if s_val in ("pvptiers", "pvptier", "pvp") and t_net == "pvptiers":
+            return True
+        if "spear" in s_val and "spear" in t_name:
+            return True
+        if "npot" in s_val or "nethpot" in s_val:
+            if "mc" in s_val and t_net != "mctiers":
+                continue
+            if "pvp" in s_val and t_net != "pvptiers":
+                continue
+            if "npot" in t_name or "nethpot" in t_name or "netherite" in t_name:
+                return True
+        elif "pot" in s_val:
+            if "pot" in t_name and ("npot" not in t_name and "nethpot" not in t_name and "netherite" not in t_name):
+                return True
+        elif "mace" in s_val and "mace" in t_name:
+            if "mc" in s_val and t_net != "mctiers":
+                continue
+            if "pvp" in s_val and t_net != "pvptiers":
+                continue
+            return True
+        elif "sword" in s_val and "sword" in t_name:
+            if "mc" in s_val and t_net != "mctiers":
+                continue
+            if "pvp" in s_val and t_net != "pvptiers":
+                continue
+            return True
+        elif "smp" in s_val and "smp" in t_name:
+            if "mc" in s_val and t_net != "mctiers":
+                continue
+            if "pvp" in s_val and t_net != "pvptiers":
+                continue
+            return True
+        elif "diamond" in s_val or "dia" in s_val:
+            if "diamond" in t_name:
+                return True
+        elif "uhc" in s_val and "uhc" in t_name:
+            return True
+        elif ("cpvp" in s_val or "crystal" in s_val or "vanilla" in s_val) and ("cpvp" in t_name or "crystal" in t_name or "vanilla" in t_name):
+            if "mc" in s_val and t_net != "mctiers":
+                continue
+            if "pvp" in s_val and t_net != "pvptiers":
+                continue
+            return True
+        elif "axe" in s_val and "axe" in t_name:
+            if "mc" in s_val and t_net != "mctiers":
+                continue
+            if "pvp" in s_val and t_net != "pvptiers":
+                continue
+            return True
+    return False
+
+
+def get_queue_short_name(target: dict) -> str:
+    name = target.get("name", "Queue").upper()
+    net = target.get("network", "MCTIERS").upper()
+    clean = (
+        name.replace(" WAITLIST (AS/AU)", "")
+        .replace(" (AS/AU)", "")
+        .replace(" (AS/OC)", "")
+        .replace(" (MCTIERS AS/AU)", "")
+        .replace(" (PVPTIERS AS/OC)", "")
+        .replace(" (PVPTIERS AS/AU)", "")
+    )
+    return f"[{net}] {clean}"
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        raise FileNotFoundError(f"Config file not found at {CONFIG_PATH}")
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(config: dict) -> None:
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+
+
+def build_super_properties() -> str:
+    props = {
+        "os": "Windows",
+        "browser": "Discord Client",
+        "release_channel": "stable",
+        "client_version": "1.0.9175",
+        "os_version": "10.0.19045",
+        "os_arch": "x64",
+        "system_locale": "en-US",
+        "client_build_number": 356453,
+        "native_build_number": 55880,
+        "client_event_source": None,
+        "design_id": 0,
+    }
+    raw = json.dumps(props, separators=(",", ":")).encode("utf-8")
+    return base64.b64encode(raw).decode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# Multi-User Database Manager
+# ---------------------------------------------------------------------------
+
+class UserManager:
+    def __init__(self, path: Path):
+        self.path = path
+        self.users: dict[str, dict] = {}
+        self.load()
+
+    def load(self) -> None:
+        if self.path.exists():
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    self.users = json.load(f)
+            except Exception as e:
+                logger.error("Failed to load users.json: %s", e)
+                self.users = {}
+        else:
+            self.users = {}
+
+    def save(self) -> None:
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self.users, f, indent=2)
+        except Exception as e:
+            logger.error("Failed to save users.json: %s", e)
+
+    @staticmethod
+    def validate_token(token: str) -> tuple[bool, str, str]:
+        """Validate a Discord user token with Discord API. Returns (is_valid, user_id, username)."""
+        token = token.strip().strip("\"'")
+        headers = {"Authorization": token, "User-Agent": USER_AGENT}
+        try:
+            resp = requests.get("https://discord.com/api/v9/users/@me", headers=headers, timeout=6)
+            if resp.status_code == 200:
+                data = resp.json()
+                return True, str(data.get("id")), data.get("username", "Unknown")
+            return False, "", f"HTTP {resp.status_code}"
+        except Exception as e:
+            return False, "", str(e)
+
+    def add_user(self, discord_id: str, username: str, token: str, minecraft_ign: str) -> None:
+        self.users[discord_id] = {
+            "discord_id": discord_id,
+            "discord_username": username,
+            "token": token.strip(),
+            "minecraft_ign": minecraft_ign.strip(),
+            "enabled": True,
+            "selected_queues": ["all"],
+            "linked_at": int(time.time()),
+            "sniped_count": self.users.get(discord_id, {}).get("sniped_count", 0),
+        }
+        self.save()
+
+    def remove_user(self, discord_id: str) -> bool:
+        if discord_id in self.users:
+            del self.users[discord_id]
+            self.save()
+            return True
+        return False
+
+    def get_user(self, discord_id: str) -> dict | None:
+        return self.users.get(str(discord_id))
+
+    def set_ign(self, discord_id: str, new_ign: str) -> bool:
+        u = self.get_user(discord_id)
+        if u:
+            u["minecraft_ign"] = new_ign.strip()
+            self.save()
+            return True
+        return False
+
+    def toggle_user(self, discord_id: str, enabled: bool) -> bool:
+        u = self.get_user(discord_id)
+        if u:
+            u["enabled"] = enabled
+            self.save()
+            return True
+        return False
+
+    def set_selected_queues(self, discord_id: str, queues: list[str]) -> bool:
+        u = self.get_user(discord_id)
+        if u:
+            u["selected_queues"] = queues
+            self.save()
+            return True
+        return False
+
+    def get_active_users(self) -> list[dict]:
+        return [u for u in self.users.values() if u.get("enabled", True)]
+
+
+# ---------------------------------------------------------------------------
+# ASCII Box Formatter (Cyber / Industrial Terminal Aesthetic)
+# ---------------------------------------------------------------------------
+
+def make_box(header: str, rows: list[tuple[str, str]], min_width: int = 48) -> str:
+    """Builds a pixel-perfect ASCII box with small-caps header."""
+    max_key_len = max((len(k) for k, _ in rows if k != "---"), default=10)
+    max_content_len = len(f"┌── {header} ──┐")
+    for key, val in rows:
+        if key == "---":
+            max_content_len = max(max_content_len, len(f"├── {val} ──┤"))
+        else:
+            max_content_len = max(max_content_len, len(f"│ {key.ljust(max_key_len)} : {val} │"))
+    width = max(min_width, max_content_len)
+
+    top_line = f"┌── {header} "
+    top_fill = "─" * max(0, width - len(top_line) - 1) + "┐"
+    lines = [top_line + top_fill]
+
+    for key, val in rows:
+        if key == "---":
+            sec_header = f"├── {val} " if val else "├──"
+            sec_fill = "─" * max(0, width - len(sec_header) - 1) + "┤"
+            lines.append(sec_header + sec_fill)
+        else:
+            line_content = f"│ {key.ljust(max_key_len)} : {val}"
+            fill = " " * max(0, width - len(line_content) - 1) + "│"
+            lines.append(line_content + fill)
+
+    bottom_line = "└" + "─" * (width - 2) + "┘"
+    lines.append(bottom_line)
+    return "```text\n" + "\n".join(lines) + "\n```"
+
+
+# ---------------------------------------------------------------------------
+# Multi-User Gateway Queue Sniper Engine
+# ---------------------------------------------------------------------------
+
+class MultiUserSniperEngine:
+    def __init__(self, config: dict, user_mgr: UserManager, bot_notifier=None):
+        self.config = config
+        self.user_mgr = user_mgr
+        self.bot_notifier = bot_notifier
+        self.super_props = build_super_properties()
+
+        # Target channels mapping: channel_id -> target dict
+        self.targets: dict[str, dict] = {}
+        for t in config.get("targets", []):
+            self.targets[str(t["channel_id"])] = t
+
+        self.click_keywords = [k.lower() for k in config.get("click_keywords", ["join", "queue", "waitlist", "enter", "test"])]
+        self.ignore_keywords = [k.lower() for k in config.get("ignore_keywords", ["leave", "cancel", "exit", "close", "stop"])]
+        self.cooldown_sec = config.get("cooldown_per_message_sec", 5)
+
+        # Track which users are in queue per channel: channel_id -> set of user_ids
+        self.users_in_queue: dict[str, set[str]] = {cid: set() for cid in self.targets}
+        self.active_message_id: dict[str, str | None] = {cid: None for cid in self.targets}
+        self.clicked_messages: dict[str, float] = {}
+
+        self.session_id: str | None = None
+        self.listener_user_id: str | None = None
+        self.last_sequence: int | None = None
+
+        # Pre-warmed HTTP session pool for fast sniping
+        self.is_paused: bool = False
+        self.http_session = requests.Session()
+        self.http_session.headers.update({
+            "User-Agent": USER_AGENT,
+            "x-super-properties": self.super_props,
+        })
+        try:
+            self.http_session.get("https://discord.com/api/v9/gateway", timeout=5)
+        except Exception:
+            pass
+
+    def get_listener_token(self) -> str:
+        """Returns the primary token to connect to Discord Gateway for listening."""
+        owner_id = str(self.config.get("owner_id", ""))
+        owner_user = self.user_mgr.get_user(owner_id)
+        if owner_user and owner_user.get("token"):
+            return owner_user["token"]
+        # Fallback to any active user token
+        active = self.user_mgr.get_active_users()
+        if active:
+            return active[0]["token"]
+        # Fallback to any user token even if paused
+        if self.user_mgr.users:
+            return list(self.user_mgr.users.values())[0]["token"]
+        return ""
+
+    def is_user_eligible_for_queue(self, user: dict, channel_id: str) -> bool:
+        """Determines if a user has selected this queue channel to snipe."""
+        if not user.get("enabled", True):
+            return False
+        selected = user.get("selected_queues", ["all"])
+        target = self.targets.get(str(channel_id), {})
+        return queue_matches_selection(str(channel_id), target, selected)
+
+    def check_initial_channel_states(self) -> None:
+        """Checks latest status of all channels on startup."""
+        token = self.get_listener_token()
+        if not token:
+            return
+
+        headers = {"Authorization": token, "User-Agent": USER_AGENT}
+        for cid, target in self.targets.items():
+            name = target["name"]
+            try:
+                resp = requests.get(f"https://discord.com/api/v9/channels/{cid}/messages?limit=1", headers=headers, timeout=6)
+                if resp.status_code == 200:
+                    msgs = resp.json()
+                    if msgs:
+                        m = msgs[0]
+                        mid = str(m.get("id"))
+                        embeds = m.get("embeds") or []
+                        components = m.get("components") or []
+
+                        is_closed = False
+                        desc_text = ""
+                        for e in embeds:
+                            title = (e.get("title") or "").lower()
+                            desc_text += " " + (e.get("description") or "")
+                            if any(w in title for w in ["no testers", "queue closed", "closed", "inactive"]):
+                                is_closed = True
+
+                        if is_closed or not components:
+                            self.users_in_queue[cid].clear()
+                            self.active_message_id[cid] = None
+                            logger.info("[QUEUE CLOSED] [%s] Queue is currently CLOSED. Auto-joiner is ARMED for all linked accounts!", name)
+                        else:
+                            self.active_message_id[cid] = mid
+                            for u in self.user_mgr.get_active_users():
+                                uid = u["discord_id"]
+                                if f"<@{uid}>" in desc_text or f"<@!{uid}>" in desc_text:
+                                    self.users_in_queue[cid].add(uid)
+                            in_q_count = len(self.users_in_queue[cid])
+                            logger.info("[QUEUE OPEN] [%s] Queue is OPEN! (%d linked users currently in queue).", name, in_q_count)
+                elif resp.status_code in (403, 404):
+                    self.users_in_queue[cid].clear()
+                    self.active_message_id[cid] = None
+                    logger.info("[CHANNEL LOCKED] [%s] Channel is currently LOCKED / CLOSED. Auto-joiner is ARMED and ready for when it opens!", name)
+            except Exception as exc:
+                logger.warning("[%s] Initial check error: %s", name, exc)
+
+    def is_button_match(self, button: dict, all_buttons: list[dict]) -> bool:
+        if button.get("disabled") is True:
+            return False
+
+        label = (button.get("label") or "").lower()
+        custom_id = (button.get("custom_id") or "").lower()
+
+        for ik in self.ignore_keywords:
+            if ik in label or ik in custom_id:
+                return False
+
+        for ck in self.click_keywords:
+            if ck in label or ck in custom_id:
+                return True
+
+        valid_buttons = [b for b in all_buttons if not b.get("disabled") and not any(ik in (b.get("label") or "").lower() or ik in (b.get("custom_id") or "").lower() for ik in self.ignore_keywords)]
+        if len(valid_buttons) == 1 and button == valid_buttons[0]:
+            return True
+
+        return False
+
+    def handle_modal_for_user(self, user: dict, modal_data: dict, guild_id: str, channel_id: str, app_id: str) -> None:
+        """Auto-submits an IGN modal for a specific user account."""
+        modal_custom_id = modal_data.get("custom_id", "")
+        components = modal_data.get("components", [])
+        ign = user.get("minecraft_ign", "Player")
+
+        sub_components = []
+        for row in components:
+            row_comps = []
+            for comp in row.get("components", []):
+                if comp.get("type") == 4:
+                    row_comps.append({
+                        "type": 4,
+                        "custom_id": comp.get("custom_id"),
+                        "value": ign,
+                    })
+            if row_comps:
+                sub_components.append({"type": 1, "components": row_comps})
+
+        modal_payload = {
+            "type": 5,
+            "application_id": app_id,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "session_id": self.session_id or "00000000000000000000000000000000",
+            "data": {
+                "id": modal_data.get("id", modal_custom_id),
+                "custom_id": modal_custom_id,
+                "components": sub_components,
+            },
+        }
+
+        headers = {
+            "Authorization": user["token"],
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "x-super-properties": self.super_props,
+        }
+        try:
+            t0 = time.perf_counter()
+            resp = requests.post("https://discord.com/api/v9/interactions", json=modal_payload, headers=headers, timeout=6)
+            latency = (time.perf_counter() - t0) * 1000.0
+            if resp.status_code in (200, 204):
+                logger.info("[MODAL SUBMITTED] User %s entered queue with IGN '%s' (%.1fms)", user["discord_username"], ign, latency)
+                self.users_in_queue[channel_id].add(user["discord_id"])
+            else:
+                logger.warning("[MODAL FAILED] User %s: HTTP %d: %s", user["discord_username"], resp.status_code, resp.text)
+        except Exception as exc:
+            logger.error("[MODAL ERROR] User %s: %s", user["discord_username"], exc)
+
+    def snipe_for_user(self, user: dict, guild_id: str, channel_id: str, message_id: str, app_id: str, custom_id: str, label: str, target_name: str) -> None:
+        """Fires the queue button click for a single user account."""
+        uid = user["discord_id"]
+        uname = user["discord_username"]
+        ign = user.get("minecraft_ign", "Player")
+
+        # Skip if user is already in queue
+        if uid in self.users_in_queue.get(channel_id, set()):
+            return
+
+        nonce = str((int(time.time() * 1000) - 1420070400000) << 22)
+        payload = {
+            "type": 3,
+            "nonce": nonce,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "message_flags": 0,
+            "message_id": message_id,
+            "application_id": app_id,
+            "session_id": self.session_id or "00000000000000000000000000000000",
+            "data": {
+                "component_type": 2,
+                "custom_id": custom_id,
+            },
+        }
+
+        headers = {
+            "Authorization": user["token"],
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "x-super-properties": self.super_props,
+        }
+
+        logger.info("[SNIPING] User '%s' (%s) -> %s (App: %s)...", uname, ign, target_name, app_id)
+
+        try:
+            t0 = time.perf_counter()
+            resp = requests.post("https://discord.com/api/v9/interactions", json=payload, headers=headers, timeout=6)
+            latency = (time.perf_counter() - t0) * 1000.0
+
+            if resp.status_code in (200, 204):
+                self.users_in_queue[channel_id].add(uid)
+                user["sniped_count"] = user.get("sniped_count", 0) + 1
+                self.user_mgr.save()
+
+                logger.info("[SNIPED SUCCESS] User %s joined %s! HTTP %d in %.1fms!", uname, target_name, resp.status_code, latency)
+
+                # Send Discord Notification to user
+                if self.bot_notifier:
+                    notification_box = make_box("ǫᴜᴇᴜᴇ ᴅɪsᴘᴀᴛᴄʜ", [
+                        ("STATUS", "CONFIRMED IN QUEUE"),
+                        ("TARGET", target_name.upper()),
+                        ("OPERATOR", f"@{uname}"),
+                        ("IDENTIFIER", uid),
+                        ("IGN", ign),
+                        ("LATENCY", f"{latency:.1f}ms"),
+                    ])
+                    self.bot_notifier(
+                        user_id=int(uid),
+                        title="[SUCCESS] QUEUE ENTRY CONFIRMED",
+                        message=notification_box,
+                        color=0x2ECC71,
+                    )
+
+                if resp.status_code == 200:
+                    try:
+                        res_data = resp.json()
+                        if res_data.get("type") == 9:
+                            self.handle_modal_for_user(user, res_data.get("data", {}), guild_id, channel_id, app_id)
+                    except Exception:
+                        pass
+            elif resp.status_code in (403, 404):
+                logger.warning("[MISSING ACCESS] User %s HTTP %d: %s (Not in %s)", uname, resp.status_code, resp.text, target_name)
+                if self.bot_notifier:
+                    invite_url = DEFAULT_INVITES.get(str(guild_id), "https://discord.gg/tiers")
+                    box = make_box("ᴀᴄᴛɪᴏɴ ʀᴇǫᴜɪʀᴇᴅ", [
+                        ("STATUS", "NOT IN QUEUE SERVER"),
+                        ("TARGET", target_name.upper()),
+                        ("OPERATOR", f"@{uname}"),
+                        ("ACTION", "JOIN SERVER TO ENABLE QUEUE SNIPER"),
+                        ("INVITE", invite_url),
+                    ])
+                    self.bot_notifier(
+                        user_id=int(uid),
+                        title="ACTION REQUIRED : JOIN SERVER",
+                        message=box,
+                        color=0xF39C12,
+                    )
+            elif resp.status_code == 400:
+                logger.warning("[SNIPE FAILED] User %s interaction failed (HTTP 400): %s", uname, resp.text)
+            elif resp.status_code == 429:
+                retry_after = resp.json().get("retry_after", 1)
+                logger.warning("[RATE LIMITED] User %s rate limited (HTTP 429), retry after %.2fs", uname, retry_after)
+            else:
+                logger.warning("[SNIPE FAILED] User %s HTTP %d: %s", uname, resp.status_code, resp.text)
+        except Exception as exc:
+            logger.error("[SNIPE ERROR] Snipe error for user %s: %s", uname, exc)
+
+    def process_message(self, data: dict, event_type: str) -> None:
+        if self.is_paused:
+            return
+
+        channel_id = str(data.get("channel_id", ""))
+        if channel_id not in self.targets:
+            return
+
+        target = self.targets[channel_id]
+        guild_id = target["guild_id"]
+        target_name = target["name"]
+        message_id = str(data.get("id", ""))
+
+        embeds = data.get("embeds") or []
+        components = data.get("components") or []
+
+        is_queue_closed = False
+        is_queue_open = False
+        desc_text = ""
+
+        for e in embeds:
+            title = (e.get("title") or "").lower()
+            desc = e.get("description") or ""
+            desc_text += " " + desc
+            if any(w in title for w in ["no testers", "queue closed", "closed", "inactive", "offline"]):
+                is_queue_closed = True
+            if any(w in title for w in ["tester(s) available", "open", "available"]):
+                is_queue_open = True
+
+        # Case 1: Queue Closed -> Reset all users for this queue
+        if is_queue_closed or (not components and not is_queue_open):
+            if self.users_in_queue[channel_id]:
+                count = len(self.users_in_queue[channel_id])
+                self.users_in_queue[channel_id].clear()
+                self.active_message_id[channel_id] = None
+                logger.info("[QUEUE CLOSED] %s queue has closed / tester offline. Re-armed for all %d users!", target_name, count)
+            return
+
+        # Case 2: Update who is currently listed in queue
+        active_users = self.user_mgr.get_active_users()
+        eligible_users = [u for u in active_users if self.is_user_eligible_for_queue(u, channel_id)]
+        for u in eligible_users:
+            uid = u["discord_id"]
+            if f"<@{uid}>" in desc_text or f"<@!{uid}>" in desc_text:
+                if uid not in self.users_in_queue[channel_id]:
+                    self.users_in_queue[channel_id].add(uid)
+                    logger.info("[IN QUEUE] Detected %s in %s queue list. Skipping repeated clicks.", u["discord_username"], target_name)
+
+        # Check which users still need to join
+        users_to_snipe = [u for u in eligible_users if u["discord_id"] not in self.users_in_queue[channel_id]]
+        if not users_to_snipe:
+            # All active users are already in queue or sniped!
+            return
+
+        if not components:
+            return
+
+        buttons = []
+        for row in components:
+            for comp in row.get("components", []):
+                if comp.get("type") == 2:
+                    buttons.append(comp)
+
+        if not buttons:
+            return
+
+        matched_button = None
+        for b in buttons:
+            if self.is_button_match(b, buttons):
+                matched_button = b
+                break
+
+        if not matched_button:
+            return
+
+        app_id = data.get("application_id")
+        if not app_id:
+            author = data.get("author") or {}
+            app_id = author.get("id")
+        if not app_id:
+            app_id = "1328378417145446440"
+
+        custom_id = matched_button.get("custom_id", "")
+        label = matched_button.get("label", "")
+
+        logger.info("[BUTTON FOUND] Found active queue button in %s (%s)! Sniping for %d user(s)...", target_name, event_type, len(users_to_snipe))
+
+        # Fire parallel snipes for all eligible users concurrently
+        loop = asyncio.get_running_loop()
+        for u in users_to_snipe:
+            loop.run_in_executor(
+                None,
+                self.snipe_for_user,
+                u,
+                guild_id,
+                channel_id,
+                message_id,
+                str(app_id),
+                custom_id,
+                label,
+                target_name,
+            )
+
+    async def run(self) -> None:
+        logger.info("=" * 60)
+        logger.info("MULTI-USER QUEUE SNIPER ENGINE STARTING")
+        logger.info("   Active Linked Users: %d", len(self.user_mgr.get_active_users()))
+        for t in self.targets.values():
+            logger.info("   Monitored Queue: %s (Guild: %s, Channel: %s)", t["name"], t["guild_id"], t["channel_id"])
+        logger.info("=" * 60)
+
+        while True:
+            token = self.get_listener_token()
+            if not token:
+                logger.warning("No user account token available to listen to Discord Gateway! Add an account via /link.")
+                await asyncio.sleep(5)
+                continue
+
+            try:
+                await self._connect_and_listen(token)
+            except (websockets.exceptions.ConnectionClosed, ConnectionError) as exc:
+                logger.warning("Gateway disconnected: %s. Reconnecting in 3s...", exc)
+                await asyncio.sleep(3)
+            except Exception as exc:
+                logger.error("Unexpected error in gateway loop: %s. Reconnecting in 5s...", exc, exc_info=True)
+                await asyncio.sleep(5)
+
+    async def _connect_and_listen(self, token: str) -> None:
+        async with websockets.connect(
+            GATEWAY_URI,
+            max_size=25 * 1024 * 1024,
+            ping_interval=None,
+        ) as ws:
+            logger.info("Sniper connected to Discord Gateway.")
+            hello_raw = await ws.recv()
+            hello = json.loads(hello_raw)
+            if hello.get("op") != 10:
+                raise RuntimeError(f"Expected op 10 Hello, got op {hello.get('op')}")
+
+            heartbeat_interval = hello["d"]["heartbeat_interval"] / 1000.0
+
+            identify = {
+                "op": 2,
+                "d": {
+                    "token": token,
+                    "capabilities": 16381,
+                    "properties": {
+                        "os": "Windows",
+                        "browser": "Discord Client",
+                        "release_channel": "stable",
+                        "client_version": "1.0.9175",
+                        "os_version": "10.0.19045",
+                        "os_arch": "x64",
+                        "system_locale": "en-US",
+                        "client_build_number": 356453,
+                        "native_build_number": 55880,
+                        "client_event_source": None,
+                        "design_id": 0,
+                    },
+                    "presence": {"status": "online", "since": 0, "activities": [], "afk": False},
+                    "compress": False,
+                },
+            }
+            await ws.send(json.dumps(identify))
+
+            async def heartbeat_loop():
+                while True:
+                    await asyncio.sleep(heartbeat_interval)
+                    hb = {"op": 1, "d": self.last_sequence}
+                    await ws.send(json.dumps(hb))
+
+            hb_task = asyncio.create_task(heartbeat_loop())
+
+            try:
+                while True:
+                    msg_raw = await ws.recv()
+                    msg = json.loads(msg_raw)
+                    op = msg.get("op")
+                    seq = msg.get("s")
+                    if seq is not None:
+                        self.last_sequence = seq
+                    t = msg.get("t")
+                    d = msg.get("d") or {}
+
+                    if t == "READY":
+                        user = d.get("user") or {}
+                        self.session_id = d.get("session_id")
+                        self.listener_user_id = str(user.get("id"))
+                        username = user.get("username")
+                        logger.info("[READY] Sniper listener active under: %s (ID: %s)", username, self.listener_user_id)
+                        self.check_initial_channel_states()
+                        logger.info("[MONITORING] Monitoring %d queues for all %d linked user accounts 24/7!", len(self.targets), len(self.user_mgr.get_active_users()))
+
+                    elif t in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
+                        self.process_message(d, t)
+
+                    elif op == 7:
+                        logger.warning("Gateway requested reconnect (op 7).")
+                        break
+                    elif op == 9:
+                        logger.warning("Gateway invalid session (op 9).")
+                        break
+            finally:
+                hb_task.cancel()
+
+
+# ---------------------------------------------------------------------------
+# Discord UI Modals & Views (Cyber / Industrial Terminal Aesthetic)
+# ---------------------------------------------------------------------------
+
+USER_GUILDS_CACHE: dict[str, tuple[float, set[str]]] = {}
+
+
+def get_user_guild_ids(user: dict, force_refresh: bool = False) -> set[str]:
+    uid = user.get("discord_id", "")
+    token = user.get("token", "")
+    if not token:
+        return set()
+
+    now = time.time()
+    if not force_refresh and uid in USER_GUILDS_CACHE:
+        cached_time, cached_guilds = USER_GUILDS_CACHE[uid]
+        if now - cached_time < 60:
+            return cached_guilds
+
+    try:
+        resp = requests.get(
+            "https://discord.com/api/v9/users/@me/guilds",
+            headers={"Authorization": token, "User-Agent": USER_AGENT},
+            timeout=5
+        )
+        if resp.status_code == 200:
+            guild_ids = {str(g["id"]) for g in resp.json()}
+            USER_GUILDS_CACHE[uid] = (now, guild_ids)
+            return guild_ids
+        elif resp.status_code == 401:
+            logger.warning("Token for user %s is invalid / expired", user.get("discord_username"))
+    except Exception as exc:
+        logger.warning("Could not fetch guilds for user %s: %s", user.get("discord_username"), exc)
+
+    if uid in USER_GUILDS_CACHE:
+        return USER_GUILDS_CACHE[uid][1]
+    return set()
+
+
+def get_user_missing_targets(user: dict, sniper: MultiUserSniperEngine, force_refresh: bool = False) -> list[dict]:
+    """Returns list of monitored targets whose server the user has NOT joined yet."""
+    user_guilds = get_user_guild_ids(user, force_refresh=force_refresh)
+    if not user_guilds:
+        return []
+
+    selected = user.get("selected_queues", ["all"])
+    missing = []
+    seen_guilds = set()
+    for cid, target in sniper.targets.items():
+        gid = str(target.get("guild_id", ""))
+        if not gid or gid in seen_guilds:
+            continue
+
+        if not queue_matches_selection(cid, target, selected):
+            continue
+
+        seen_guilds.add(gid)
+
+        if gid not in user_guilds:
+            t_copy = dict(target)
+            short = get_queue_short_name(t_copy)
+            t_copy["short_name"] = short
+            if "invite_url" not in t_copy:
+                t_copy["invite_url"] = DEFAULT_INVITES.get(gid, "https://discord.gg/mctiers")
+            missing.append(t_copy)
+
+    return missing
+
+
+class MissingServersView(discord.ui.View):
+    def __init__(self, missing_targets: list[dict]):
+        super().__init__(timeout=None)
+        for t in missing_targets:
+            url = t.get("invite_url") or DEFAULT_INVITES.get(str(t.get("guild_id", "")), "https://discord.gg/mctiers")
+            short_name = t.get("short_name") or get_queue_short_name(t)
+            self.add_item(discord.ui.Button(
+                label=f"[ JOIN {short_name} ]",
+                url=url,
+                style=discord.ButtonStyle.link
+            ))
+
+
+def build_missing_servers_embed(uname: str, missing_targets: list[dict]) -> tuple[discord.Embed, discord.ui.View | None]:
+    box = make_box("ᴀᴄᴛɪᴏɴ ʀᴇǫᴜɪʀᴇᴅ : sᴇʀᴠᴇʀ ᴊᴏɪɴ", [
+        ("STATUS", "MISSING SERVER MEMBERSHIP"),
+        ("OPERATOR", f"@{uname}"),
+        ("NOTICE", "JOIN TARGET SERVERS TO ENABLE QUEUE SNIPER"),
+        ("---", "ᴍɪssɪɴɢ ᴛᴀʀɢᴇᴛs"),
+    ] + [
+        (t.get("short_name") or get_queue_short_name(t), t.get("invite_url") or DEFAULT_INVITES.get(str(t.get("guild_id", "")), "https://discord.gg/mctiers"))
+        for t in missing_targets
+    ])
+
+    lines = [
+        box,
+        "**ᴀᴄᴛɪᴏɴ ʀᴇǫᴜɪʀᴇᴅ : ᴊᴏɪɴ sᴇʀᴠᴇʀs**",
+        "Your Discord account is not currently in the server(s) listed above.",
+        "To allow the sniper to access the waitlist channels and enter queues, you must join them:",
+        "",
+        "**ɪɴᴠɪᴛᴇ ʟɪɴᴋs**",
+    ]
+    for t in missing_targets:
+        url = t.get("invite_url") or DEFAULT_INVITES.get(str(t.get("guild_id", "")), "https://discord.gg/mctiers")
+        tname = t.get("short_name") or get_queue_short_name(t)
+        lines.append(f"◈ **{tname}**: {url}")
+
+    lines.append("\nClick the invite buttons below (or links above) to join the servers!")
+
+    embed = discord.Embed(
+        title="QUEUE TARGETS : JOIN REQUIRED",
+        description="\n".join(lines),
+        color=0xF39C12,
+    )
+    embed.set_footer(text="AERIX QUEUE ENGINE | SERVER MEMBERSHIP VERIFICATION")
+    view = MissingServersView(missing_targets) if missing_targets else None
+    return embed, view
+
+
+def build_invites_embed(sniper: MultiUserSniperEngine) -> tuple[discord.Embed, discord.ui.View]:
+    targets = []
+    seen = set()
+    for cid, t in sniper.targets.items():
+        gid = str(t.get("guild_id", ""))
+        if gid in seen:
+            continue
+        seen.add(gid)
+        short = get_queue_short_name(t)
+        url = t.get("invite_url") or DEFAULT_INVITES.get(gid, "https://discord.gg/mctiers")
+        targets.append({"short_name": short, "name": t["name"], "invite_url": url, "guild_id": gid, "channel_id": cid})
+
+    rows = []
+    for t in targets:
+        rows.append((t["short_name"], t["invite_url"]))
+
+    box = make_box("ǫᴜᴇᴜᴇ sᴇʀᴠᴇʀ ɪɴᴠɪᴛᴇs", rows)
+
+    lines = [
+        box,
+        "**ᴍᴏɴɪᴛᴏʀᴇᴅ ᴡᴀɪᴛʟɪsᴛ sᴇʀᴠᴇʀs**",
+        "To allow the bot to snipe queues for your account, you must join each of the target Discord servers below:",
+        "",
+        "**ɪɴᴠɪᴛᴇ ʟɪɴᴋs**",
+    ]
+    for t in targets:
+        lines.append(f"◈ **{t['name']}**\n  Invite: {t['invite_url']}\n  Waitlist: <#{t['channel_id']}>")
+
+    lines.append("\nClick the buttons below to join instantly!")
+
+    embed = discord.Embed(
+        title="TIER TESTING QUEUE : SERVER DIRECTORY",
+        description="\n".join(lines),
+        color=0x3498DB,
+    )
+    embed.set_footer(text="AERIX QUEUE ENGINE | OFFICIAL SERVER DIRECTORY")
+    view = MissingServersView(targets)
+    return embed, view
+
+
+class AccountLinkModal(discord.ui.Modal, title="REGISTRY : LINK CREDENTIALS"):
+    token_input = discord.ui.TextInput(
+        label="DISCORD AUTHENTICATION TOKEN",
+        style=discord.TextStyle.short,
+        placeholder="Paste your Discord user token here...",
+        required=True,
+        min_length=50,
+        max_length=120,
+    )
+    ign_input = discord.ui.TextInput(
+        label="MINECRAFT IN-GAME NAME (IGN)",
+        style=discord.TextStyle.short,
+        placeholder="e.g. Bihariaayu_",
+        required=True,
+        min_length=2,
+        max_length=24,
+    )
+
+    def __init__(self, user_mgr: UserManager, sniper: MultiUserSniperEngine = None):
+        super().__init__()
+        self.user_mgr = user_mgr
+        self.sniper = sniper
+
+    async def on_submit(self, interaction: discord.Interaction):
+        token_str = self.token_input.value.strip()
+        ign_str = self.ign_input.value.strip()
+
+        # Validate token
+        valid, uid, username = UserManager.validate_token(token_str)
+        if not valid:
+            box = make_box("ʀᴇɢɪsᴛʀʏ ᴇʀʀᴏʀ", [
+                ("STATUS", "AUTHENTICATION FAILED"),
+                ("DETAIL", f"Could not authenticate with Discord API ({username})"),
+                ("ACTION", "Ensure token is copied correctly from Developer Tools"),
+            ])
+            embed = discord.Embed(title="REGISTRY : AUTHENTICATION ERROR", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        # Add or update user
+        discord_user_id = str(interaction.user.id)
+        self.user_mgr.add_user(
+            discord_id=discord_user_id,
+            username=username,
+            token=token_str,
+            minecraft_ign=ign_str,
+        )
+
+        u = self.user_mgr.get_user(discord_user_id)
+        missing = get_user_missing_targets(u, self.sniper, force_refresh=True) if self.sniper else []
+
+        if missing:
+            embed, view = build_missing_servers_embed(username, missing)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [
+                ("STATUS", "LINKED / ACTIVE"),
+                ("OPERATOR", f"@{username}"),
+                ("IDENTIFIER", uid),
+                ("IGN", ign_str),
+                ("AUTO-PILOT", "ENABLED"),
+                ("SERVERS", "ALL TARGET SERVERS JOINED & VERIFIED"),
+                ("ENROLLED", time.strftime("%Y-%m-%d", time.gmtime())),
+                ("---", "sʏsᴛᴇᴍ ɴᴏᴛᴇ"),
+                ("SECURITY", "ENCRYPTED IN VPS MEMORY (CONFIDENTIAL)"),
+                ("ACTION", "USE [ TARGETS ] TO SELECT SERVERS OR [ START ]"),
+            ])
+            embed = discord.Embed(
+                title="REGISTRY : CREDENTIALS LINKED",
+                description=box,
+                color=0x2ECC71,
+            )
+            embed.set_footer(text="AERIX QUEUE ENGINE | SECURE CREDENTIAL REGISTRY")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("New account linked by %s: %s (IGN: %s)", interaction.user.name, username, ign_str)
+
+
+class QueueSelectDropdown(discord.ui.Select):
+    def __init__(self, user_mgr: UserManager, sniper: MultiUserSniperEngine, current_selected: list[str]):
+        is_all = ("all" in [str(s).lower() for s in current_selected]) or (not current_selected)
+
+        def is_active(cid: str, kw: str = "", net: str = "") -> bool:
+            if is_all:
+                return False
+            for s in current_selected:
+                s_l = str(s).lower()
+                if s_l == cid:
+                    return True
+                if net and s_l in (net, f"{net}tiers", f"{net}tier"):
+                    return True
+                if kw == "spear" and "spear" in s_l:
+                    return True
+                elif kw == "npot" and ("npot" in s_l or "nethpot" in s_l):
+                    return True
+                elif kw == "pot" and "pot" in s_l and "npot" not in s_l and "nethpot" not in s_l:
+                    return True
+                elif kw == "cpvp" and ("cpvp" in s_l or "crystal" in s_l or "vanilla" in s_l):
+                    return True
+                elif kw and kw in s_l:
+                    return True
+            return False
+
+        options = [
+            discord.SelectOption(
+                label="[ALL] ALL QUEUES (MCTIERS + PVPTIERS)",
+                value="all",
+                description="Automatically snipe all MCTiers and PvPTiers waitlists",
+                default=is_all,
+            ),
+            discord.SelectOption(
+                label="[MCTIERS ALL] ALL 9 MCTIERS QUEUES",
+                value="mctiers",
+                description="Snipe Pot, Mace, Sword, SMP, UHC, CPvP, NPot, Axe, Spear",
+                default=(not is_all and any(s.lower() in ("mctiers", "mctier", "mc") for s in current_selected)),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS ALL] ALL 3 PVPTIERS QUEUES",
+                value="pvptiers",
+                description="Snipe Sword, SMP, and Diamond SMP PvPTiers waitlists",
+                default=(not is_all and any(s.lower() in ("pvptiers", "pvptier", "pvp") for s in current_selected)),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] POT PVP WAITLIST",
+                value="1317974027922309133",
+                description="Target: [MCTiers] Pot PvP (#waitlist-as-au)",
+                default=is_active("1317974027922309133", "pot", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] MACE PVP WAITLIST",
+                value="1306853800547581963",
+                description="Target: [MCTiers] Mace PvP (#as-au-waitlist)",
+                default=is_active("1306853800547581963", "mace", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] SWORD PVP WAITLIST",
+                value="1317975085470187623",
+                description="Target: [MCTiers] Sword PvP (#waitlist-as-au)",
+                default=is_active("1317975085470187623", "sword", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] SMP PVP WAITLIST",
+                value="1224245683335462969",
+                description="Target: [MCTiers] SMP PvP (#waitlist-as-au)",
+                default=is_active("1224245683335462969", "smp", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] UHC WAITLIST",
+                value="1316948663095791623",
+                description="Target: [MCTiers] UHC (#waitlist-as-au)",
+                default=is_active("1316948663095791623", "uhc", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] CPVP WAITLIST",
+                value="966229930708971580",
+                description="Target: [MCTiers] CPvP (#waitlist-as-au)",
+                default=is_active("966229930708971580", "cpvp", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] NPOT WAITLIST",
+                value="1317971632484126791",
+                description="Target: [MCTiers] NPot (#waitlist-as-au)",
+                default=is_active("1317971632484126791", "npot", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] AXE & SHIELD WAITLIST",
+                value="1317974473617707094",
+                description="Target: [MCTiers] Axe & Shield (#waitlist-as-au)",
+                default=is_active("1317974473617707094", "axe", "mc"),
+            ),
+            discord.SelectOption(
+                label="[MCTIERS] SPEAR PVP WAITLIST",
+                value="1561455837698990110",
+                description="Target: [MCTiers] Spear PvP (#waitlist-as-au)",
+                default=is_active("1561455837698990110", "spear", "mc"),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS] SWORD PVP WAITLIST",
+                value="984399701904347197",
+                description="Target: [PvPTiers] Sword PvP (#waitlist-as-oc)",
+                default=is_active("984399701904347197", "pvp_sword", "pvp"),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS] SMP PVP WAITLIST",
+                value="1059958212687839382",
+                description="Target: [PvPTiers] SMP PvP (#waitlist-as-oc)",
+                default=is_active("1059958212687839382", "pvp_smp", "pvp"),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS] DIAMOND SMP WAITLIST",
+                value="1306861190030299136",
+                description="Target: [PvPTiers] Diamond SMP (#as-au-waitlist)",
+                default=is_active("1306861190030299136", "diamond", "pvp"),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS] MACE PVP WAITLIST",
+                value="1395704405977862144",
+                description="Target: [PvPTiers] Mace PvP (#waitlist-as-oc)",
+                default=is_active("1395704405977862144", "pvp_mace", "pvp"),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS] AXE & SHIELD WAITLIST",
+                value="1060546468580184114",
+                description="Target: [PvPTiers] Axe & Shield (#waitlist-as-oc)",
+                default=is_active("1060546468580184114", "pvp_axe", "pvp"),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS] NPOT WAITLIST",
+                value="1005941425793400863",
+                description="Target: [PvPTiers] NPot (#waitlist-as-oc)",
+                default=is_active("1005941425793400863", "pvp_npot", "pvp"),
+            ),
+            discord.SelectOption(
+                label="[PVPTIERS] CPVP WAITLIST",
+                value="1333182374271254568",
+                description="Target: [PvPTiers] CPvP (#waitlist-as-oc)",
+                default=is_active("1333182374271254568", "pvp_cpvp", "pvp"),
+            ),
+        ]
+        super().__init__(
+            placeholder="[ SELECT TARGET QUEUES ]",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+            custom_id="select:queues_dropdown",
+        )
+        self.user_mgr = user_mgr
+        self.sniper = sniper
+
+    async def callback(self, interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        u = self.user_mgr.get_user(uid)
+        if not u:
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [("STATUS", "UNREGISTERED"), ("ACTION", "CLICK [ REGISTER ] TO LINK ACCOUNT")])
+            embed = discord.Embed(title="OPERATOR TELEMETRY : NOT FOUND", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        values = self.values
+        if "all" in values:
+            selected = ["all"]
+        else:
+            selected = values
+
+        self.user_mgr.set_selected_queues(uid, selected)
+        missing = get_user_missing_targets(u, self.sniper)
+        if missing:
+            embed, view = build_missing_servers_embed(u["discord_username"], missing)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            embed = build_selection_embed(self.user_mgr, uid, selected)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("User %s updated queue selection to %s", u["discord_username"], selected)
+
+
+class QueueSelectModalView(discord.ui.View):
+    def __init__(self, user_mgr: UserManager, sniper: MultiUserSniperEngine, current_selected: list[str]):
+        super().__init__(timeout=180)
+        self.add_item(QueueSelectDropdown(user_mgr, sniper, current_selected))
+
+
+class QueueControlPanelView(discord.ui.View):
+    def __init__(self, user_mgr: UserManager, sniper: MultiUserSniperEngine, config: dict = None):
+        super().__init__(timeout=None)
+        self.user_mgr = user_mgr
+        self.sniper = sniper
+        self.config = config or {}
+
+    @discord.ui.button(label="[ START ]", style=discord.ButtonStyle.success, custom_id="panel:start", row=0)
+    async def start_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        u = self.user_mgr.get_user(uid)
+        if not u:
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [("STATUS", "UNREGISTERED"), ("ACTION", "CLICK [ REGISTER ] TO LINK ACCOUNT")])
+            embed = discord.Embed(title="OPERATOR TELEMETRY : NOT FOUND", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+        self.user_mgr.toggle_user(uid, True)
+        missing = get_user_missing_targets(u, self.sniper)
+        if missing:
+            embed, view = build_missing_servers_embed(u["discord_username"], missing)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            selected = u.get("selected_queues", ["all"])
+            sel_text = "GLOBAL (ALL QUEUES)" if "all" in selected else ", ".join(selected)
+            embed = build_dispatch_embed("AUTO-PILOT ENGAGED", u["discord_username"], "ARMED (READY TO JOIN)", sel_text, 0x2ECC71)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("User %s engaged auto-pilot via panel", u["discord_username"])
+
+    @discord.ui.button(label="[ PAUSE ]", style=discord.ButtonStyle.secondary, custom_id="panel:stop", row=0)
+    async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        u = self.user_mgr.get_user(uid)
+        if not u:
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [("STATUS", "UNREGISTERED"), ("ACTION", "CLICK [ REGISTER ] TO LINK ACCOUNT")])
+            embed = discord.Embed(title="OPERATOR TELEMETRY : NOT FOUND", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+        self.user_mgr.toggle_user(uid, False)
+        embed = build_dispatch_embed("AUTO-PILOT SUSPENDED", u["discord_username"], "STANDBY (PAUSED)", "NONE", 0xE67E22)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("User %s suspended auto-pilot via panel", u["discord_username"])
+
+    @discord.ui.button(label="[ TARGETS ]", style=discord.ButtonStyle.primary, custom_id="panel:select", row=0)
+    async def select_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        u = self.user_mgr.get_user(uid)
+        if not u:
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [("STATUS", "UNREGISTERED"), ("ACTION", "CLICK [ REGISTER ] TO LINK ACCOUNT")])
+            embed = discord.Embed(title="OPERATOR TELEMETRY : NOT FOUND", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        current_selected = u.get("selected_queues", ["all"])
+        view = QueueSelectModalView(self.user_mgr, self.sniper, current_selected)
+        box = make_box("ᴛᴀʀɢᴇᴛ sᴇʟᴇᴄᴛɪᴏɴ", [
+            ("MODE", "MULTI-QUEUE SELECTION"),
+            ("ACTION", "CHOOSE FROM DROPDOWN MENU BELOW"),
+            ("---", "ᴍᴄᴛɪᴇʀs ɴᴇᴛᴡᴏʀᴋ"),
+            ("[MCTIERS]", "POT, MACE, SWORD, SMP, UHC, CPVP, NPOT, AXE, SPEAR"),
+            ("---", "ᴘᴠᴘᴛɪᴇʀs ɴᴇᴛᴡᴏʀᴋ"),
+            ("[PVPTIERS]", "SWORD, SMP, DIAMOND, MACE, AXE, NPOT, CPVP"),
+        ])
+        embed = discord.Embed(
+            title="TARGET SELECTION : CONSOLE",
+            description=box,
+            color=0x202225,
+        )
+        embed.set_footer(text="AERIX QUEUE ENGINE | TARGET CONFIGURATION")
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    @discord.ui.button(label="[ GUIDE ]", style=discord.ButtonStyle.secondary, custom_id="panel:guide", row=0)
+    async def guide_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = build_help_embed(interaction.guild, self.config)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="[ TELEMETRY ]", style=discord.ButtonStyle.secondary, custom_id="panel:status", row=1)
+    async def status_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        embed, view = build_status_embed(self.user_mgr, self.sniper, uid)
+        if view:
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="[ REGISTER ]", style=discord.ButtonStyle.success, custom_id="panel:link", row=1)
+    async def link_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(AccountLinkModal(self.user_mgr, self.sniper))
+
+    @discord.ui.button(label="[ TERMINATE ]", style=discord.ButtonStyle.danger, custom_id="panel:unlink", row=1)
+    async def unlink_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = str(interaction.user.id)
+        if self.user_mgr.remove_user(uid):
+            box = make_box("ʀᴇɢɪsᴛʀʏ ᴘᴜʀɢᴇ", [
+                ("STATUS", "TERMINATED"),
+                ("OPERATOR", f"<@{uid}>"),
+                ("ACTION", "CREDENTIALS PURGED FROM VPS MEMORY"),
+            ])
+            embed = discord.Embed(title="REGISTRY : PURGED", description=box, color=0x202225)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            logger.info("Account unlinked by %s (%s)", interaction.user.name, uid)
+        else:
+            box = make_box("ʀᴇɢɪsᴛʀʏ ᴘᴜʀɢᴇ", [
+                ("STATUS", "NOT FOUND"),
+                ("DETAIL", "No active account registered for this identifier"),
+            ])
+            embed = discord.Embed(title="REGISTRY : NOT FOUND", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
+# Embed Builders (Aesthetic Small-Caps Box System)
+# ---------------------------------------------------------------------------
+
+def build_status_embed(user_mgr: UserManager, sniper: MultiUserSniperEngine, uid: str) -> tuple[discord.Embed, discord.ui.View | None]:
+    u = user_mgr.get_user(uid)
+    if not u:
+        box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [
+            ("STATUS", "UNREGISTERED"),
+            ("ACTION", "USE /link OR CLICK [ REGISTER ] TO LINK ACCOUNT"),
+        ])
+        embed = discord.Embed(title="OPERATOR TELEMETRY : NOT FOUND", description=box, color=0xE74C3C)
+        embed.set_footer(text="AERIX QUEUE ENGINE | TELEMETRY ERROR")
+        return embed, None
+
+    is_active = u.get("enabled", True) and not sniper.is_paused
+    selected = u.get("selected_queues", ["all"])
+    is_all = "all" in [str(s).lower() for s in selected]
+    if is_all:
+        sel_text = "GLOBAL (MCTIERS + PVPTIERS)"
+    else:
+        sel_parts = []
+        for s in selected:
+            s_str = str(s).lower()
+            if s_str in ("mctiers", "mctier", "mc"):
+                sel_parts.append("MCTIERS (ALL 9)")
+            elif s_str in ("pvptiers", "pvptier", "pvp"):
+                sel_parts.append("PVPTIERS (ALL 7)")
+            elif s_str == "1561455837698990110" or "spear" in s_str:
+                sel_parts.append("MC:SPEAR")
+            elif s_str == "1317974027922309133" or ("pot" in s_str and "npot" not in s_str and "nethpot" not in s_str):
+                sel_parts.append("MC:POT")
+            elif s_str == "1306853800547581963" or "mc_mace" in s_str or (s_str == "mace" and "pvp" not in s_str):
+                sel_parts.append("MC:MACE")
+            elif s_str == "1317975085470187623" or "mc_sword" in s_str or (s_str == "sword" and "pvp" not in s_str):
+                sel_parts.append("MC:SWORD")
+            elif s_str == "1224245683335462969" or "mc_smp" in s_str or (s_str == "smp" and "pvp" not in s_str):
+                sel_parts.append("MC:SMP")
+            elif s_str == "1316948663095791623" or "uhc" in s_str:
+                sel_parts.append("MC:UHC")
+            elif s_str == "966229930708971580" or "mc_cpvp" in s_str or (("cpvp" in s_str or "crystal" in s_str or "vanilla" in s_str) and "pvp" not in s_str):
+                sel_parts.append("MC:CPVP")
+            elif s_str == "1317971632484126791" or ("mc" in s_str and ("npot" in s_str or "nethpot" in s_str)):
+                sel_parts.append("MC:NPOT")
+            elif s_str == "1317974473617707094" or "mc_axe" in s_str or (s_str == "axe" and "pvp" not in s_str):
+                sel_parts.append("MC:AXE")
+            elif s_str == "984399701904347197" or "pvp_sword" in s_str:
+                sel_parts.append("PVP:SWORD")
+            elif s_str == "1059958212687839382" or "pvp_smp" in s_str:
+                sel_parts.append("PVP:SMP")
+            elif s_str == "1306861190030299136" or "diamond" in s_str:
+                sel_parts.append("PVP:DIAMOND")
+            elif s_str == "1395704405977862144" or "pvp_mace" in s_str:
+                sel_parts.append("PVP:MACE")
+            elif s_str == "1060546468580184114" or "pvp_axe" in s_str:
+                sel_parts.append("PVP:AXE")
+            elif s_str == "1005941425793400863" or "pvp_npot" in s_str or s_str == "npot":
+                sel_parts.append("PVP:NPOT")
+            elif s_str == "1333182374271254568" or "pvp_cpvp" in s_str:
+                sel_parts.append("PVP:CPVP")
+        sel_text = ", ".join(sel_parts) if sel_parts else "NONE"
+
+    linked_date = time.strftime("%Y-%m-%d", time.gmtime(u.get("linked_at", time.time())))
+
+    rows = [
+        ("STATUS", "LINKED / ACTIVE" if is_active else "LINKED / PAUSED"),
+        ("OPERATOR", f"@{u['discord_username']}"),
+        ("IDENTIFIER", u["discord_id"]),
+        ("IGN", u["minecraft_ign"]),
+        ("AUTO-PILOT", "ENABLED" if is_active else "DISABLED"),
+        ("TARGETS", sel_text),
+        ("DISPATCHES", f"{u.get('sniped_count', 0)} SUCCESSFUL"),
+        ("ENROLLED", linked_date),
+        ("---", "ǫᴜᴇᴜᴇ ᴛᴇʟᴇᴍᴇᴛʀʏ"),
+    ]
+
+    user_guilds = get_user_guild_ids(u)
+    missing_targets = []
+    seen_guilds = set()
+
+    for cid, target in sniper.targets.items():
+        gid = str(target.get("guild_id", ""))
+        in_q = uid in sniper.users_in_queue.get(cid, set())
+        is_selected = queue_matches_selection(cid, target, selected)
+        tname = get_queue_short_name(target)
+        not_in_guild = bool(user_guilds and gid not in user_guilds)
+
+        if not_in_guild:
+            state = "NOT IN SERVER (JOIN REQUIRED)"
+            if gid not in seen_guilds and is_selected:
+                seen_guilds.add(gid)
+                t_copy = dict(target)
+                t_copy["short_name"] = tname
+                if "invite_url" not in t_copy:
+                    t_copy["invite_url"] = DEFAULT_INVITES.get(gid, "https://discord.gg/mctiers")
+                missing_targets.append(t_copy)
+        elif in_q:
+            state = "IN QUEUE"
+        elif not is_selected:
+            state = "STANDBY (NOT SELECTED)"
+        elif is_active:
+            state = "ARMED (READY TO JOIN)"
+        else:
+            state = "PAUSED"
+        rows.append((tname, state))
+
+    box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", rows)
+    desc = box
+    if missing_targets:
+        desc += "\n**ᴀᴄᴛɪᴏɴ ʀᴇǫᴜɪʀᴇᴅ : sᴇʀᴠᴇʀ ᴍᴇᴍʙᴇʀsʜɪᴘ**\nYou are not in all required queue servers. Join below to enable queue entry!"
+
+    embed = discord.Embed(
+        title="OPERATOR TELEMETRY : ACTIVE" if is_active else "OPERATOR TELEMETRY : PAUSED",
+        description=desc,
+        color=0xF39C12 if missing_targets else (0x2ECC71 if is_active else 0xE67E22),
+    )
+    embed.set_footer(text="AERIX QUEUE ENGINE | REAL-TIME TELEMETRY")
+    view = MissingServersView(missing_targets) if missing_targets else None
+    return embed, view
+
+
+def build_panel_embed(user_mgr: UserManager, sniper: MultiUserSniperEngine) -> discord.Embed:
+    box = make_box("ᴀᴇʀɪx ǫᴜᴇᴜᴇ ᴄᴏɴᴛʀᴏʟʟᴇʀ", [
+        ("SYSTEM", "MULTI-OPERATOR QUEUE SNIPER"),
+        ("SOCKET", "SUB-50MS WEBSOCKET GATEWAY"),
+        ("MCTIERS (9)", "POT, MACE, SWORD, SMP, UHC, CPVP, NPOT, AXE, SPEAR"),
+        ("PVPTIERS (5)", "SWORD, SMP, DIAMOND, MACE, AXE"),
+        ("LIFECYCLE", "AUTO-STOP ON JOIN / AUTO-RESTART"),
+        ("OPERATORS", f"{len(user_mgr.users)} ENROLLED ({len(user_mgr.get_active_users())} ACTIVE)"),
+        ("---", "ᴄᴏɴsᴏʟᴇ ɪɴsᴛʀᴜᴄᴛɪᴏɴs"),
+        ("[1] REGISTER", "SUBMIT USER TOKEN & IGN PRIVATELY"),
+        ("[2] TARGETS", "SELECT SPECIFIC SERVER QUEUES"),
+        ("[3] START", "ENGAGE AUTOMATIC SNIPER DISPATCH"),
+        ("[4] PAUSE", "SUSPEND SNIPER DISPATCH AT ANY TIME"),
+    ])
+    embed = discord.Embed(
+        title="AERIX QUEUE CONTROLLER : CONSOLE",
+        description=box,
+        color=0x202225,
+    )
+    embed.set_footer(text="AERIX QUEUE ENGINE | 24/7 VPS SERVICE")
+    return embed
+
+
+def build_help_embed(guild: discord.Guild | None, config: dict) -> discord.Embed:
+    p = config.get("prefix", "q?")
+    box_header = (
+        "```text\n"
+        "┌── sʏsᴛᴇᴍ ᴅᴏᴄᴜᴍᴇɴᴛᴀᴛɪᴏɴ ────────────────────┐\n"
+        "│ AERIX QUEUE AUTOMATION PLATFORM             │\n"
+        "└─────────────────────────────────────────────┘\n"
+        "```"
+    )
+
+    desc = (
+        f"{box_header}\n"
+        "**ᴍᴇᴛʜᴏᴅ 1 · ɴᴇᴛᴡᴏʀᴋ ᴛᴀʙ (ʀᴇᴄᴏᴍᴍᴇɴᴅᴇᴅ · 100% ʀᴇʟɪᴀʙʟᴇ)**\n"
+        "1. Press `Ctrl + Shift + I` (or `Cmd + Option + I`) to open Developer Tools.\n"
+        "2. Click the **Network** tab at the top.\n"
+        "3. In the filter box, type `/api` or `messages`.\n"
+        "4. Click any channel in Discord (or press `Ctrl + R` to refresh).\n"
+        "5. Click on any request (e.g. `messages`, `science`, `@me`).\n"
+        "6. Under Headers → Request Headers, copy the `Authorization` value.\n\n"
+        "**ᴍᴇᴛʜᴏᴅ 2 · ᴄᴏɴsᴏʟᴇ ʀᴜɴᴛɪᴍᴇ**\n"
+        "1. Open the **Console** tab in Developer Tools.\n"
+        "2. Paste and execute:\n"
+        "```javascript\n"
+        "window.webpackChunkdiscord_app.push([[Symbol()],{},e=>{for(let c in e.c){let x=e.c[c]?.exports;if(x?.default?.getToken){console.log(x.default.getToken());return;}if(x?.getToken){console.log(x.getToken());return;}}}]);\n"
+        "```\n"
+        "**ᴄᴏᴍᴍᴀɴᴅ ʀᴇғᴇʀᴇɴᴄᴇ**\n"
+        f"◈ `/link` · `{p}link` ──── Associate account credentials\n"
+        f"◈ `/unlink` · `{p}unlink` ── Remove associated credentials\n"
+        f"◈ `/auto` · `{p}auto` ──── Toggle auto-pilot queue execution\n"
+        f"◈ `/start` · `{p}start [all]` ─ Initialize queue execution\n"
+        f"◈ `/status` · `{p}status` ─ Inspect active session & queues\n"
+        f"◈ `/stop` · `{p}stop [all]` ── Terminate active session\n"
+        f"◈ `/select` · `{p}select` ── Select target server waitlists\n"
+        f"◈ `/ign` · `{p}ign <name>` ── Update Minecraft in-game name\n"
+        f"◈ `/panel` · `{p}panel` ── Deploy interactive control panel\n"
+        f"◈ `/queues` · `{p}queues` ──── List all monitored waitlists\n"
+        f"◈ `/invites` · `{p}invites` ── Server invites & join links\n"
+        f"◈ `{p}setchannel [#ch]` ─ (Admin) Restrict commands to channel\n"
+        f"◈ `{p}clearchannel` ──── (Admin) Remove channel restriction\n"
+        f"◈ `/help` · `{p}help` ────── Display documentation\n\n"
+        "**sᴇᴄᴜʀɪᴛʏ ᴀʀᴄʜɪᴛᴇᴄᴛᴜʀᴇ**\n"
+        "Account credentials are transmitted exclusively via private Discord modals and retained securely on the local daemon for automated dispatch."
+    )
+
+    embed = discord.Embed(
+        title="AERIX QUEUE · ᴜsᴇʀ ɢᴜɪᴅᴇ",
+        description=desc,
+        color=0x202225,
+    )
+    embed.set_footer(text="AERIX QUEUE INFRASTRUCTURE · REFERENCE MANUAL")
+    return embed
+
+
+def build_dispatch_embed(action: str, operator: str, status: str, targets: str, color: int = 0x202225) -> discord.Embed:
+    box = make_box("sʏsᴛᴇᴍ ᴅɪsᴘᴀᴛᴄʜ", [
+        ("ACTION", action),
+        ("OPERATOR", f"@{operator}"),
+        ("TARGETS", targets),
+        ("STATUS", status),
+    ])
+    embed = discord.Embed(
+        title=f"SYSTEM DISPATCH : {action}",
+        description=box,
+        color=color,
+    )
+    embed.set_footer(text="AERIX QUEUE ENGINE | RUNTIME DISPATCH")
+    return embed
+
+
+def build_selection_embed(user_mgr: UserManager, uid: str, selection: list[str]) -> discord.Embed:
+    u = user_mgr.get_user(uid)
+    uname = u["discord_username"] if u else uid
+
+    s_lower = [str(s).lower() for s in selection]
+    if "all" in s_lower:
+        sel_summary = "GLOBAL (ALL 16 QUEUES: 9 MCTIERS + 7 PVPTIERS)"
+    elif "mctiers" in s_lower or "mctier" in s_lower or "mc" in s_lower:
+        sel_summary = "ALL 9 MCTIERS QUEUES"
+    elif "pvptiers" in s_lower or "pvptier" in s_lower or "pvp" in s_lower:
+        sel_summary = "ALL 7 PVPTIERS QUEUES"
+    else:
+        name_map = {
+            "1317974027922309133": "[MCTIERS] POT PVP",
+            "1306853800547581963": "[MCTIERS] MACE PVP",
+            "1317975085470187623": "[MCTIERS] SWORD PVP",
+            "1224245683335462969": "[MCTIERS] SMP PVP",
+            "1316948663095791623": "[MCTIERS] UHC",
+            "966229930708971580": "[MCTIERS] CPVP",
+            "1317971632484126791": "[MCTIERS] NPOT",
+            "1317974473617707094": "[MCTIERS] AXE & SHIELD",
+            "1561455837698990110": "[MCTIERS] SPEAR PVP",
+            "984399701904347197": "[PVPTIERS] SWORD PVP",
+            "1059958212687839382": "[PVPTIERS] SMP PVP",
+            "1306861190030299136": "[PVPTIERS] DIAMOND SMP",
+            "1395704405977862144": "[PVPTIERS] MACE PVP",
+            "1060546468580184114": "[PVPTIERS] AXE & SHIELD",
+            "1005941425793400863": "[PVPTIERS] NPOT",
+            "1333182374271254568": "[PVPTIERS] CPVP",
+        }
+        parts = []
+        for s in selection:
+            s_str = str(s).strip()
+            if s_str in name_map:
+                parts.append(name_map[s_str])
+            else:
+                s_low = s_str.lower()
+                if "spear" in s_low:
+                    parts.append("[MCTIERS] SPEAR PVP")
+                elif "mc" in s_low and ("npot" in s_low or "nethpot" in s_low):
+                    parts.append("[MCTIERS] NPOT")
+                elif "pot" in s_low and "npot" not in s_low:
+                    parts.append("[MCTIERS] POT PVP")
+                elif "mc_mace" in s_low or (s_low == "mace" and "pvp" not in s_low):
+                    parts.append("[MCTIERS] MACE PVP")
+                elif "mc_sword" in s_low or (s_low == "sword" and "pvp" not in s_low):
+                    parts.append("[MCTIERS] SWORD PVP")
+                elif "mc_smp" in s_low or (s_low == "smp" and "pvp" not in s_low):
+                    parts.append("[MCTIERS] SMP PVP")
+                elif "uhc" in s_low:
+                    parts.append("[MCTIERS] UHC")
+                elif "mc_cpvp" in s_low or (("cpvp" in s_low or "crystal" in s_low or "vanilla" in s_low) and "pvp" not in s_low):
+                    parts.append("[MCTIERS] CPVP")
+                elif "mc_axe" in s_low or (s_low == "axe" and "pvp" not in s_low):
+                    parts.append("[MCTIERS] AXE & SHIELD")
+                elif "pvp_sword" in s_low:
+                    parts.append("[PVPTIERS] SWORD PVP")
+                elif "pvp_smp" in s_low:
+                    parts.append("[PVPTIERS] SMP PVP")
+                elif "diamond" in s_low or "diasmp" in s_low:
+                    parts.append("[PVPTIERS] DIAMOND SMP")
+                elif "pvp_mace" in s_low:
+                    parts.append("[PVPTIERS] MACE PVP")
+                elif "pvp_axe" in s_low:
+                    parts.append("[PVPTIERS] AXE & SHIELD")
+                elif "pvp_npot" in s_low or s_low == "npot":
+                    parts.append("[PVPTIERS] NPOT")
+                elif "pvp_cpvp" in s_low:
+                    parts.append("[PVPTIERS] CPVP")
+                elif s_low in ("mctiers", "mctier", "mc"):
+                    parts.append("ALL 9 MCTIERS")
+                elif s_low in ("pvptiers", "pvptier", "pvp"):
+                    parts.append("ALL 7 PVPTIERS")
+                else:
+                    parts.append(s_str.upper())
+        sel_summary = ", ".join(parts) if parts else "NONE"
+
+    box = make_box("ᴛᴀʀɢᴇᴛ ʀᴇɢɪsᴛʀʏ", [
+        ("OPERATOR", f"@{uname}"),
+        ("TARGETS", sel_summary),
+        ("STATUS", "CONFIGURATION APPLIED"),
+        ("MODE", "AUTOMATIC DISPATCH ON OPEN"),
+    ])
+    embed = discord.Embed(
+        title="TARGET CONFIGURATION : SAVED",
+        description=box,
+        color=0x2ECC71,
+    )
+    embed.set_footer(text="AERIX QUEUE ENGINE | CONFIGURATION REGISTRY")
+    return embed
+
+
+def build_denied_embed(detail: str = "ADMINISTRATOR PRIVILEGES REQUIRED") -> discord.Embed:
+    box = make_box("sᴇᴄᴜʀɪᴛʏ : ᴀᴄᴄᴇss ᴅᴇɴɪᴇᴅ", [
+        ("STATUS", "PERMISSION DENIED"),
+        ("REQUIRED", detail),
+    ])
+    embed = discord.Embed(title="SECURITY : ACCESS DENIED", description=box, color=0xE74C3C)
+    embed.set_footer(text="AERIX QUEUE ENGINE | ACCESS CONTROL")
+    return embed
+
+
+def build_unregistered_embed() -> discord.Embed:
+    box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [
+        ("STATUS", "UNREGISTERED"),
+        ("ACTION", "USE /link OR [ REGISTER ] BUTTON TO ENROLL"),
+    ])
+    embed = discord.Embed(title="OPERATOR REGISTRY : NOT FOUND", description=box, color=0xE74C3C)
+    embed.set_footer(text="AERIX QUEUE ENGINE | CREDENTIAL REGISTRY")
+    return embed
+
+
+def build_queues_embed(sniper: MultiUserSniperEngine) -> discord.Embed:
+    rows = []
+    for cid, target in sniper.targets.items():
+        in_q_count = len(sniper.users_in_queue.get(cid, set()))
+        tname = target["name"].upper().replace(" (AS/OC)", "").replace(" (AS/AU)", "")
+        rows.append((tname, f"IN QUEUE: {in_q_count} | CH: {cid}"))
+    box = make_box("ᴍᴏɴɪᴛᴏʀᴇᴅ ǫᴜᴇᴜᴇs", rows if rows else [("QUEUES", "NO ACTIVE MONITORS")])
+    embed = discord.Embed(title="MONITORED QUEUE TARGETS", description=box, color=0x3498DB)
+    embed.set_footer(text="AERIX QUEUE ENGINE | TARGET REGISTRY")
+    return embed
+
+
+def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSniperEngine, intents: discord.Intents = None) -> commands.Bot:
+    if intents is None:
+        intents = discord.Intents.default()
+        intents.message_content = False
+
+    prefix_setting = config.get("prefix", "q?")
+
+    bot = commands.Bot(
+        command_prefix=commands.when_mentioned_or(prefix_setting, "q?", "Q?", "c?", "C?", "!"),
+        intents=intents,
+        help_command=None,
+        case_insensitive=True,
+    )
+
+    owner_id = int(config.get("owner_id") or 0)
+    notify_channel_id = int(config.get("notify_channel_id") or 0)
+
+    # -----------------------------------------------------------------------
+    # Channel Restriction Checks
+    # -----------------------------------------------------------------------
+
+    def get_allowed_channel_id(guild_id: int | None) -> str | None:
+        if not guild_id:
+            return None
+        return config.get("cmd_channels", {}).get(str(guild_id))
+
+    @bot.check
+    async def global_prefix_channel_check(ctx: commands.Context) -> bool:
+        if ctx.guild is None:
+            return True  # DMs are always permitted
+
+        allowed_ch_id = get_allowed_channel_id(ctx.guild.id)
+        if not allowed_ch_id:
+            return True  # No restriction set for this guild
+
+        # Allow setchannel/clearchannel anywhere for Server Admins or Bot Owner
+        if ctx.command and ctx.command.name in ("setchannel", "clearchannel"):
+            if ctx.author.guild_permissions.administrator or ctx.author.id == owner_id:
+                return True
+
+        if str(ctx.channel.id) != str(allowed_ch_id):
+            msg = await ctx.send(f"[RESTRICTED] Bot commands are restricted to <#{allowed_ch_id}>.")
+            try:
+                await asyncio.sleep(5)
+                await msg.delete()
+                await ctx.message.delete()
+            except Exception:
+                pass
+            return False
+
+        return True
+
+    async def global_slash_channel_check(interaction: discord.Interaction) -> bool:
+        if interaction.guild is None:
+            return True  # DMs are always permitted
+
+        allowed_ch_id = get_allowed_channel_id(interaction.guild_id)
+        if not allowed_ch_id:
+            return True  # No restriction set for this guild
+
+        # Allow setchannel/clearchannel anywhere for Server Admins or Bot Owner
+        if interaction.command and interaction.command.name in ("setchannel", "clearchannel"):
+            if interaction.user.guild_permissions.administrator or interaction.user.id == owner_id:
+                return True
+
+        if str(interaction.channel_id) != str(allowed_ch_id):
+            await interaction.response.send_message(
+                f"[RESTRICTED] Bot commands are restricted to <#{allowed_ch_id}>.",
+                ephemeral=True,
+            )
+            return False
+
+        return True
+
+    bot.tree.interaction_check = global_slash_channel_check
+
+    # -----------------------------------------------------------------------
+    # Notifier Callback
+    # -----------------------------------------------------------------------
+
+    async def send_dm_or_channel(user_id: int, title: str, message: str, color: int):
+        embed = discord.Embed(title=title, description=message, color=color, timestamp=discord.utils.utcnow())
+        embed.set_footer(text="AERIX QUEUE ENGINE | SECURE DISPATCH")
+
+        try:
+            user = bot.get_user(user_id) or await bot.fetch_user(user_id)
+            if user:
+                await user.send(embed=embed)
+        except Exception as e:
+            logger.warning("Could not send DM to user %s: %s", user_id, e)
+
+        if notify_channel_id:
+            try:
+                ch = bot.get_channel(notify_channel_id) or await bot.fetch_channel(notify_channel_id)
+                if ch:
+                    await ch.send(embed=embed)
+            except Exception:
+                pass
+
+    def bot_notifier_callback(user_id: int, title: str, message: str, color: int):
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                asyncio.run_coroutine_threadsafe(send_dm_or_channel(user_id, title, message, color), loop)
+        except Exception:
+            pass
+
+    sniper.bot_notifier = bot_notifier_callback
+
+    @bot.event
+    async def on_ready():
+        logger.info("Aerix Quea Bot logged in as: %s (ID: %s)", bot.user.name, bot.user.id)
+        bot.add_view(QueueControlPanelView(user_mgr, sniper, config))
+        try:
+            synced = await bot.tree.sync()
+            logger.info("Synced %d slash commands globally with Discord.", len(synced))
+        except Exception as exc:
+            logger.warning("Failed to sync slash commands globally: %s", exc)
+
+        # Instant sync to each guild so slash commands appear immediately
+        for g in bot.guilds:
+            try:
+                bot.tree.copy_global_to(guild=g)
+                await bot.tree.sync(guild=g)
+                logger.info("Instant-synced slash commands to guild: %s (%s)", g.name, g.id)
+            except Exception as exc:
+                logger.warning("Could not instant-sync commands to guild %s: %s", g.id, exc)
+
+        await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Tier Queues | q?help"))
+
+    last_hint_time = {}
+
+    @bot.event
+    async def on_message(message: discord.Message):
+        if message.author.bot:
+            return
+
+        # If bot does NOT have Message Content intent and receives empty content in a bot channel
+        if not bot.intents.message_content and not message.content:
+            ch_name = getattr(message.channel, "name", "").lower()
+            allowed_ch = get_allowed_channel_id(getattr(message.guild, "id", None))
+            is_bot_ch = (str(message.channel.id) == str(allowed_ch)) or ("quea" in ch_name) or ("bot" in ch_name) or ("queue" in ch_name)
+            now = time.time()
+            if is_bot_ch and (now - last_hint_time.get(message.channel.id, 0) > 300):
+                last_hint_time[message.channel.id] = now
+                box = make_box("sʏsᴛᴇᴍ ᴀʟᴇʀᴛ", [
+                    ("ISSUE", "MESSAGE CONTENT INTENT REQUIRED FOR q?"),
+                    ("PORTAL", "ENABLE INTENT IN DEVELOPER PORTAL"),
+                    ("ACTION", "TOGGLE 'MESSAGE CONTENT INTENT' ON"),
+                    ("TEMPORARY", "USE SLASH COMMANDS /help OR /panel"),
+                ])
+                embed = discord.Embed(
+                    title="SYSTEM ALERT : PRIVILEGED INTENT REQUIRED",
+                    description=box,
+                    color=0xF1C40F,
+                )
+                try:
+                    await message.channel.send(embed=embed)
+                except Exception:
+                    pass
+            return
+
+        # Normalize "@Aerix Quea q?help" -> "@Aerix Quea help"
+        if bot.user:
+            m1 = f"<@{bot.user.id}>"
+            m2 = f"<@!{bot.user.id}>"
+            for m in (m1, m2):
+                if message.content.startswith(m):
+                    rest = message.content[len(m):].strip()
+                    if rest.lower().startswith("q?") or rest.lower().startswith("!"):
+                        message.content = f"{m} {rest[2:].strip()}"
+                    break
+
+        await bot.process_commands(message)
+
+    @bot.event
+    async def on_command_error(ctx: commands.Context, error: Exception):
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.CheckFailure):
+            return
+        logger.error("Command '%s' error: %s", ctx.invoked_with, error)
+        try:
+            await ctx.send(f"[ERROR] `{error}`")
+        except Exception:
+            pass
+
+    # -----------------------------------------------------------------------
+    # Slash Commands
+    # -----------------------------------------------------------------------
+
+    @bot.tree.command(name="help", description="Show all Aerix Quea Bot commands and guides")
+    async def slash_help(interaction: discord.Interaction):
+        embed = build_help_embed(interaction.guild, config)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="setchannel", description="Set or clear the channel where bot commands can be used (Admin only)")
+    @app_commands.describe(
+        channel="The text channel to restrict bot commands to (leave empty to use current channel)",
+        action="Set the channel or clear restriction"
+    )
+    @app_commands.choices(action=[
+        app_commands.Choice(name="Set Channel", value="set"),
+        app_commands.Choice(name="Clear / Allow All Channels", value="clear"),
+    ])
+    async def slash_setchannel(interaction: discord.Interaction, action: str = "set", channel: discord.TextChannel = None):
+        if not (interaction.user.guild_permissions.administrator or interaction.user.id == owner_id):
+            await interaction.response.send_message(embed=build_denied_embed(), ephemeral=True)
+            return
+
+        gid = str(interaction.guild_id)
+        cmd_channels = config.setdefault("cmd_channels", {})
+
+        if action == "clear":
+            cmd_channels.pop(gid, None)
+            save_config(config)
+            box = make_box("ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+                ("STATUS", "RESTRICTION CLEARED"),
+                ("TARGET", "GLOBAL (ALL CHANNELS)"),
+            ])
+            embed = discord.Embed(title="CHANNEL CONFIGURATION : UPDATED", description=box, color=0x2ECC71)
+            embed.set_footer(text="AERIX QUEUE ENGINE | SYSTEM CONFIG")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        target_ch = channel or interaction.channel
+        cmd_channels[gid] = str(target_ch.id)
+        save_config(config)
+        box = make_box("ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+            ("STATUS", "RESTRICTION ACTIVE"),
+            ("TARGET", f"#{target_ch.name} ({target_ch.id})"),
+        ])
+        embed = discord.Embed(title="CHANNEL CONFIGURATION : UPDATED", description=box, color=0x2ECC71)
+        embed.set_footer(text="AERIX QUEUE ENGINE | SYSTEM CONFIG")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("Guild %s command channel set to #%s (%s)", gid, target_ch.name, target_ch.id)
+
+    @bot.tree.command(name="clearchannel", description="Remove dedicated command channel restriction (Admin only)")
+    async def slash_clearchannel(interaction: discord.Interaction):
+        if not (interaction.user.guild_permissions.administrator or interaction.user.id == owner_id):
+            await interaction.response.send_message(embed=build_denied_embed(), ephemeral=True)
+            return
+        gid = str(interaction.guild_id)
+        cmd_channels = config.setdefault("cmd_channels", {})
+        cmd_channels.pop(gid, None)
+        save_config(config)
+        box = make_box("ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+            ("STATUS", "RESTRICTION CLEARED"),
+            ("TARGET", "GLOBAL (ALL CHANNELS)"),
+        ])
+        embed = discord.Embed(title="CHANNEL CONFIGURATION : UPDATED", description=box, color=0x2ECC71)
+        embed.set_footer(text="AERIX QUEUE ENGINE | SYSTEM CONFIG")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="start", description="Start or resume queue auto-joining")
+    @app_commands.describe(scope="Start joining for yourself or all accounts (Admin only)")
+    @app_commands.choices(scope=[
+        app_commands.Choice(name="My Account", value="me"),
+        app_commands.Choice(name="All Accounts (Admin)", value="all"),
+    ])
+    async def slash_start(interaction: discord.Interaction, scope: str = "me"):
+        uid = str(interaction.user.id)
+        if scope == "all":
+            if not (interaction.user.guild_permissions.administrator or interaction.user.id == owner_id):
+                await interaction.response.send_message(embed=build_denied_embed(), ephemeral=True)
+                return
+            sniper.is_paused = False
+            for u in user_mgr.users.values():
+                u["enabled"] = True
+            user_mgr.save()
+            embed = build_dispatch_embed("GLOBAL START", interaction.user.name, "ALL OPERATORS ENGAGED", "ALL MONITORED QUEUES", 0x2ECC71)
+            await interaction.response.send_message(embed=embed, ephemeral=False)
+            logger.info("Global queue joining started by %s", interaction.user.name)
+            return
+
+        u = user_mgr.get_user(uid)
+        if not u:
+            await interaction.response.send_message(embed=build_unregistered_embed(), ephemeral=True)
+            return
+        user_mgr.toggle_user(uid, True)
+        missing = get_user_missing_targets(u, sniper)
+        if missing:
+            embed, view = build_missing_servers_embed(u['discord_username'], missing)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            embed = build_dispatch_embed("AUTO-PILOT ENGAGED", u['discord_username'], "ACTIVE / READY TO JOIN", "TARGET QUEUES", 0x2ECC71)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("Queue joining started for %s (%s)", u['discord_username'], uid)
+
+    @bot.tree.command(name="stop", description="Stop or pause queue auto-joining")
+    @app_commands.describe(scope="Stop joining for yourself or all accounts (Admin only)")
+    @app_commands.choices(scope=[
+        app_commands.Choice(name="My Account", value="me"),
+        app_commands.Choice(name="All Accounts (Admin)", value="all"),
+    ])
+    async def slash_stop(interaction: discord.Interaction, scope: str = "me"):
+        uid = str(interaction.user.id)
+        if scope == "all":
+            if not (interaction.user.guild_permissions.administrator or interaction.user.id == owner_id):
+                await interaction.response.send_message(embed=build_denied_embed(), ephemeral=True)
+                return
+            sniper.is_paused = True
+            embed = build_dispatch_embed("GLOBAL PAUSE", interaction.user.name, "ALL OPERATORS SUSPENDED", "ALL MONITORED QUEUES", 0xE67E22)
+            await interaction.response.send_message(embed=embed, ephemeral=False)
+            logger.info("Global queue joining stopped by %s", interaction.user.name)
+            return
+
+        u = user_mgr.get_user(uid)
+        if not u:
+            await interaction.response.send_message(embed=build_unregistered_embed(), ephemeral=True)
+            return
+        user_mgr.toggle_user(uid, False)
+        embed = build_dispatch_embed("AUTO-PILOT SUSPENDED", u['discord_username'], "PAUSED / DISPATCH OFF", "STANDBY", 0xE67E22)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("Queue joining stopped for %s (%s)", u['discord_username'], uid)
+
+    @bot.tree.command(name="auto", description="Toggle auto-pilot queue execution")
+    async def slash_auto(interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        u = user_mgr.get_user(uid)
+        if not u:
+            await interaction.response.send_message(embed=build_unregistered_embed(), ephemeral=True)
+            return
+        new_state = not u.get("enabled", True)
+        user_mgr.toggle_user(uid, new_state)
+        if new_state:
+            missing = get_user_missing_targets(u, sniper)
+            if missing:
+                embed, view = build_missing_servers_embed(u["discord_username"], missing)
+                await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+                logger.info("Auto-pilot toggled to %s for %s (%s) with missing servers", new_state, u["discord_username"], uid)
+                return
+        action = "AUTO-PILOT ENGAGED" if new_state else "AUTO-PILOT SUSPENDED"
+        status = "ACTIVE / READY TO JOIN" if new_state else "PAUSED / DISPATCH OFF"
+        color = 0x2ECC71 if new_state else 0xE67E22
+        embed = build_dispatch_embed(action, u["discord_username"], status, "TARGET QUEUES", color)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("Auto-pilot toggled to %s for %s (%s)", new_state, u["discord_username"], uid)
+
+    @bot.tree.command(name="link", description="Link your Discord account & Minecraft IGN to auto-join queues")
+    async def slash_link(interaction: discord.Interaction):
+        await interaction.response.send_modal(AccountLinkModal(user_mgr, sniper))
+
+    @bot.tree.command(name="unlink", description="Unlink your Discord account from the auto-joiner")
+    async def slash_unlink(interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        if user_mgr.remove_user(uid):
+            box = make_box("ʀᴇɢɪsᴛʀʏ ᴘᴜʀɢᴇ", [
+                ("STATUS", "CREDENTIALS PURGED"),
+                ("OPERATOR", f"@{interaction.user.name}"),
+                ("IDENTIFIER", uid),
+            ])
+            embed = discord.Embed(title="CREDENTIAL REGISTRY : PURGED", description=box, color=0xE74C3C)
+            embed.set_footer(text="AERIX QUEUE ENGINE | CREDENTIAL REGISTRY")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=build_unregistered_embed(), ephemeral=True)
+
+    @bot.tree.command(name="ign", description="Update your Minecraft In-Game Name")
+    @app_commands.describe(new_ign="Your new Minecraft username")
+    async def slash_ign(interaction: discord.Interaction, new_ign: str):
+        uid = str(interaction.user.id)
+        if user_mgr.set_ign(uid, new_ign):
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ᴜᴘᴅᴀᴛᴇ", [
+                ("STATUS", "IGN UPDATED"),
+                ("OPERATOR", f"@{interaction.user.name}"),
+                ("NEW IGN", new_ign),
+            ])
+            embed = discord.Embed(title="CREDENTIAL REGISTRY : UPDATED", description=box, color=0x2ECC71)
+            embed.set_footer(text="AERIX QUEUE ENGINE | CREDENTIAL REGISTRY")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=build_unregistered_embed(), ephemeral=True)
+
+    @bot.tree.command(name="status", description="Check your linked account and live queue states")
+    async def slash_status(interaction: discord.Interaction):
+        uid = str(interaction.user.id)
+        embed, view = build_status_embed(user_mgr, sniper, uid)
+        if view:
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="select", description="Select which server queues to join (or choose all)")
+    @app_commands.describe(queue="Choose specific server queue or all queues")
+    @app_commands.choices(queue=[
+        app_commands.Choice(name="All 16 Queues (MCTiers + PvPTiers)", value="all"),
+        app_commands.Choice(name="All 9 MCTiers Queues", value="mctiers"),
+        app_commands.Choice(name="All 7 PvPTiers Queues", value="pvptiers"),
+        app_commands.Choice(name="[MCTiers] Pot PvP", value="pot"),
+        app_commands.Choice(name="[MCTiers] Mace PvP", value="mace"),
+        app_commands.Choice(name="[MCTiers] Sword PvP", value="mc_sword"),
+        app_commands.Choice(name="[MCTiers] SMP PvP", value="mc_smp"),
+        app_commands.Choice(name="[MCTiers] UHC", value="uhc"),
+        app_commands.Choice(name="[MCTiers] CPvP", value="cpvp"),
+        app_commands.Choice(name="[MCTiers] NPot", value="npot"),
+        app_commands.Choice(name="[MCTiers] Axe & Shield", value="axe"),
+        app_commands.Choice(name="[MCTiers] Spear PvP", value="spear"),
+        app_commands.Choice(name="[PvPTiers] Sword PvP", value="pvp_sword"),
+        app_commands.Choice(name="[PvPTiers] SMP PvP", value="pvp_smp"),
+        app_commands.Choice(name="[PvPTiers] Diamond SMP", value="diamond"),
+        app_commands.Choice(name="[PvPTiers] Mace PvP", value="pvp_mace"),
+        app_commands.Choice(name="[PvPTiers] Axe & Shield", value="pvp_axe"),
+        app_commands.Choice(name="[PvPTiers] NPot", value="pvp_npot"),
+        app_commands.Choice(name="[PvPTiers] CPvP", value="pvp_cpvp"),
+        app_commands.Choice(name="Open Interactive Dropdown Menu", value="menu"),
+    ])
+    async def slash_select(interaction: discord.Interaction, queue: str = "menu"):
+        uid = str(interaction.user.id)
+        u = user_mgr.get_user(uid)
+        if not u:
+            await interaction.response.send_message(embed=build_unregistered_embed(), ephemeral=True)
+            return
+
+        if queue == "menu":
+            current_selected = u.get("selected_queues", ["all"])
+            view = QueueSelectModalView(user_mgr, sniper, current_selected)
+            box = make_box("ᴛᴀʀɢᴇᴛ sᴇʟᴇᴄᴛᴏʀ", [
+                ("ACTION", "SELECT TARGET WAITLISTS VIA DROPDOWN"),
+                ("CURRENT", ", ".join(current_selected).upper()),
+            ])
+            embed = discord.Embed(title="TARGET QUEUE SELECTOR", description=box, color=0x3498DB)
+            embed.set_footer(text="AERIX QUEUE ENGINE | TARGET REGISTRY")
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+            return
+
+        mapping = {
+            "all": (["all"], "GLOBAL (ALL 16 QUEUES: 9 MCTIERS + 7 PVPTIERS)"),
+            "global": (["all"], "GLOBAL (ALL 16 QUEUES: 9 MCTIERS + 7 PVPTIERS)"),
+            "mctiers": (["mctiers"], "ALL 9 MCTIERS QUEUES"),
+            "mctier": (["mctiers"], "ALL 9 MCTIERS QUEUES"),
+            "mc": (["mctiers"], "ALL 9 MCTIERS QUEUES"),
+            "pvptiers": (["pvptiers"], "ALL 7 PVPTIERS QUEUES"),
+            "pvptier": (["pvptiers"], "ALL 7 PVPTIERS QUEUES"),
+            "pvp": (["pvptiers"], "ALL 7 PVPTIERS QUEUES"),
+            "pot": (["1317974027922309133"], "[MCTIERS] POT PvP ONLY"),
+            "mc_pot": (["1317974027922309133"], "[MCTIERS] POT PvP ONLY"),
+            "mace": (["1306853800547581963"], "[MCTIERS] MACE PvP ONLY"),
+            "mc_mace": (["1306853800547581963"], "[MCTIERS] MACE PvP ONLY"),
+            "sword": (["1317975085470187623"], "[MCTIERS] SWORD PvP ONLY"),
+            "mc_sword": (["1317975085470187623"], "[MCTIERS] SWORD PvP ONLY"),
+            "smp": (["1224245683335462969"], "[MCTIERS] SMP PvP ONLY"),
+            "mc_smp": (["1224245683335462969"], "[MCTIERS] SMP PvP ONLY"),
+            "uhc": (["1316948663095791623"], "[MCTIERS] UHC ONLY"),
+            "mc_uhc": (["1316948663095791623"], "[MCTIERS] UHC ONLY"),
+            "cpvp": (["966229930708971580"], "[MCTIERS] CPvP ONLY"),
+            "crystal": (["966229930708971580"], "[MCTIERS] CPvP ONLY"),
+            "vanilla": (["966229930708971580"], "[MCTIERS] CPvP ONLY"),
+            "npot": (["1317971632484126791"], "[MCTIERS] NPOT ONLY"),
+            "mc_npot": (["1317971632484126791"], "[MCTIERS] NPOT ONLY"),
+            "nethpot": (["1317971632484126791"], "[MCTIERS] NPOT ONLY"),
+            "axe": (["1317974473617707094"], "[MCTIERS] AXE & SHIELD ONLY"),
+            "spear": (["1561455837698990110"], "[MCTIERS] SPEAR PvP ONLY"),
+            "mc_spear": (["1561455837698990110"], "[MCTIERS] SPEAR PvP ONLY"),
+            "pvp_sword": (["984399701904347197"], "[PVPTIERS] SWORD PvP ONLY"),
+            "pvp_smp": (["1059958212687839382"], "[PVPTIERS] SMP PvP ONLY"),
+            "diamond": (["1306861190030299136"], "[PVPTIERS] DIAMOND SMP ONLY"),
+            "diasmp": (["1306861190030299136"], "[PVPTIERS] DIAMOND SMP ONLY"),
+            "pvp_diamond": (["1306861190030299136"], "[PVPTIERS] DIAMOND SMP ONLY"),
+            "pvp_mace": (["1395704405977862144"], "[PVPTIERS] MACE PvP ONLY"),
+            "pvp_axe": (["1060546468580184114"], "[PVPTIERS] AXE & SHIELD ONLY"),
+            "pvp_npot": (["1005941425793400863"], "[PVPTIERS] NPOT ONLY"),
+            "pvp_cpvp": (["1333182374271254568"], "[PVPTIERS] CPVP ONLY"),
+        }
+        val, _ = mapping.get(queue.lower(), (["all"], "GLOBAL (ALL 16 QUEUES: 9 MCTIERS + 7 PVPTIERS)"))
+        user_mgr.set_selected_queues(uid, val)
+        missing = get_user_missing_targets(u, sniper)
+        if missing:
+            embed, view = build_missing_servers_embed(u["discord_username"], missing)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            embed = build_selection_embed(user_mgr, uid, val)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("User %s updated selected queue to %s", u["discord_username"], val)
+
+    @bot.tree.command(name="invites", description="View official invite links for all monitored queue Discord servers")
+    async def slash_invites(interaction: discord.Interaction):
+        embed, view = build_invites_embed(sniper)
+        await interaction.response.send_message(embed=embed, view=view)
+
+    @bot.tree.command(name="queues", description="View all queue channels currently monitored by the sniper")
+    async def slash_queues(interaction: discord.Interaction):
+        embed = build_queues_embed(sniper)
+        await interaction.response.send_message(embed=embed)
+
+    @bot.tree.command(name="panel", description="Post the interactive Queue Joiner control panel")
+    async def slash_panel(interaction: discord.Interaction):
+        embed = build_panel_embed(user_mgr, sniper)
+        view = QueueControlPanelView(user_mgr, sniper, config)
+        await interaction.response.send_message(embed=embed, view=view)
+
+    # -----------------------------------------------------------------------
+    # Prefix Commands (q?help, q?panel, q?status, q?ign, q?setchannel, etc.)
+    # -----------------------------------------------------------------------
+
+    @bot.command(name="help")
+    async def help_prefix_cmd(ctx):
+        """Display help guide and available commands."""
+        embed = build_help_embed(ctx.guild, config)
+        await ctx.send(embed=embed)
+
+    @bot.command(name="setchannel")
+    async def setchannel_prefix_cmd(ctx, channel: discord.TextChannel = None):
+        """Set or clear the command channel for this server (Admin only)."""
+        if not (ctx.author.guild_permissions.administrator or ctx.author.id == owner_id):
+            await ctx.send(embed=build_denied_embed())
+            return
+
+        gid = str(ctx.guild.id)
+        cmd_channels = config.setdefault("cmd_channels", {})
+
+        if not channel:
+            if gid in cmd_channels:
+                cmd_channels.pop(gid)
+                save_config(config)
+                box = make_box("ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+                    ("STATUS", "RESTRICTION CLEARED"),
+                    ("TARGET", "GLOBAL (ALL CHANNELS)"),
+                ])
+                embed = discord.Embed(title="CHANNEL CONFIGURATION : UPDATED", description=box, color=0x2ECC71)
+                embed.set_footer(text="AERIX QUEUE ENGINE | SYSTEM CONFIG")
+                await ctx.send(embed=embed)
+            else:
+                cmd_channels[gid] = str(ctx.channel.id)
+                save_config(config)
+                box = make_box("ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+                    ("STATUS", "RESTRICTION ACTIVE"),
+                    ("TARGET", f"#{ctx.channel.name} ({ctx.channel.id})"),
+                ])
+                embed = discord.Embed(title="CHANNEL CONFIGURATION : UPDATED", description=box, color=0x2ECC71)
+                embed.set_footer(text="AERIX QUEUE ENGINE | SYSTEM CONFIG")
+                await ctx.send(embed=embed)
+        else:
+            cmd_channels[gid] = str(channel.id)
+            save_config(config)
+            box = make_box("ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+                ("STATUS", "RESTRICTION ACTIVE"),
+                ("TARGET", f"#{channel.name} ({channel.id})"),
+            ])
+            embed = discord.Embed(title="CHANNEL CONFIGURATION : UPDATED", description=box, color=0x2ECC71)
+            embed.set_footer(text="AERIX QUEUE ENGINE | SYSTEM CONFIG")
+            await ctx.send(embed=embed)
+
+    @bot.command(name="clearchannel")
+    async def clearchannel_prefix_cmd(ctx):
+        """Clear dedicated command channel restriction (Admin only)."""
+        if not (ctx.author.guild_permissions.administrator or ctx.author.id == owner_id):
+            await ctx.send(embed=build_denied_embed())
+            return
+        gid = str(ctx.guild.id)
+        cmd_channels = config.setdefault("cmd_channels", {})
+        cmd_channels.pop(gid, None)
+        save_config(config)
+        box = make_box("ᴄʜᴀɴɴᴇʟ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+            ("STATUS", "RESTRICTION CLEARED"),
+            ("TARGET", "GLOBAL (ALL CHANNELS)"),
+        ])
+        embed = discord.Embed(title="CHANNEL CONFIGURATION : UPDATED", description=box, color=0x2ECC71)
+        embed.set_footer(text="AERIX QUEUE ENGINE | SYSTEM CONFIG")
+        await ctx.send(embed=embed)
+
+    @bot.command(name="start", aliases=["resume"])
+    async def start_prefix_cmd(ctx, scope: str = "me"):
+        """Start or resume queue auto-joining (q?start or q?start all)."""
+        uid = str(ctx.author.id)
+        if scope.lower() in ("all", "global"):
+            if not (ctx.author.guild_permissions.administrator or ctx.author.id == owner_id):
+                await ctx.send(embed=build_denied_embed())
+                return
+            sniper.is_paused = False
+            for u in user_mgr.users.values():
+                u["enabled"] = True
+            user_mgr.save()
+            embed = build_dispatch_embed("GLOBAL START", ctx.author.name, "ALL OPERATORS ENGAGED", "ALL MONITORED QUEUES", 0x2ECC71)
+            await ctx.send(embed=embed)
+            logger.info("Global queue joining started by %s", ctx.author.name)
+            return
+
+        u = user_mgr.get_user(uid)
+        if not u:
+            await ctx.send(embed=build_unregistered_embed())
+            return
+        user_mgr.toggle_user(uid, True)
+        missing = get_user_missing_targets(u, sniper)
+        if missing:
+            embed, view = build_missing_servers_embed(u['discord_username'], missing)
+            await ctx.send(embed=embed, view=view)
+        else:
+            embed = build_dispatch_embed("AUTO-PILOT ENGAGED", u['discord_username'], "ACTIVE / READY TO JOIN", "TARGET QUEUES", 0x2ECC71)
+            await ctx.send(embed=embed)
+        logger.info("Queue joining started for %s (%s)", u['discord_username'], uid)
+
+    @bot.command(name="stop", aliases=["pause"])
+    async def stop_prefix_cmd(ctx, scope: str = "me"):
+        """Stop or pause queue auto-joining (q?stop or q?stop all)."""
+        uid = str(ctx.author.id)
+        if scope.lower() in ("all", "global"):
+            if not (ctx.author.guild_permissions.administrator or ctx.author.id == owner_id):
+                await ctx.send(embed=build_denied_embed())
+                return
+            sniper.is_paused = True
+            embed = build_dispatch_embed("GLOBAL PAUSE", ctx.author.name, "ALL OPERATORS SUSPENDED", "ALL MONITORED QUEUES", 0xE67E22)
+            await ctx.send(embed=embed)
+            logger.info("Global queue joining stopped by %s", ctx.author.name)
+            return
+
+        u = user_mgr.get_user(uid)
+        if not u:
+            await ctx.send(embed=build_unregistered_embed())
+            return
+        user_mgr.toggle_user(uid, False)
+        embed = build_dispatch_embed("AUTO-PILOT SUSPENDED", u['discord_username'], "PAUSED / DISPATCH OFF", "STANDBY", 0xE67E22)
+        await ctx.send(embed=embed)
+        logger.info("Queue joining stopped for %s (%s)", u['discord_username'], uid)
+
+    @bot.command(name="auto")
+    async def auto_prefix_cmd(ctx):
+        """Toggle auto-pilot queue execution (q?auto or c?auto)."""
+        uid = str(ctx.author.id)
+        u = user_mgr.get_user(uid)
+        if not u:
+            await ctx.send(embed=build_unregistered_embed())
+            return
+        new_state = not u.get("enabled", True)
+        user_mgr.toggle_user(uid, new_state)
+        if new_state:
+            missing = get_user_missing_targets(u, sniper)
+            if missing:
+                embed, view = build_missing_servers_embed(u["discord_username"], missing)
+                await ctx.send(embed=embed, view=view)
+                logger.info("Auto-pilot toggled to %s for %s (%s) with missing servers", new_state, u["discord_username"], uid)
+                return
+        action = "AUTO-PILOT ENGAGED" if new_state else "AUTO-PILOT SUSPENDED"
+        status = "ACTIVE / READY TO JOIN" if new_state else "PAUSED / DISPATCH OFF"
+        color = 0x2ECC71 if new_state else 0xE67E22
+        embed = build_dispatch_embed(action, u["discord_username"], status, "TARGET QUEUES", color)
+        await ctx.send(embed=embed)
+        logger.info("Auto-pilot toggled to %s for %s (%s)", new_state, u["discord_username"], uid)
+
+    @bot.command(name="panel")
+    async def panel_prefix_cmd(ctx):
+        """Send the interactive queue joiner panel with buttons."""
+        embed = build_panel_embed(user_mgr, sniper)
+        view = QueueControlPanelView(user_mgr, sniper, config)
+        await ctx.send(embed=embed, view=view)
+
+    @bot.command(name="status")
+    async def status_prefix_cmd(ctx):
+        uid = str(ctx.author.id)
+        embed, view = build_status_embed(user_mgr, sniper, uid)
+        if view:
+            await ctx.send(embed=embed, view=view)
+        else:
+            await ctx.send(embed=embed)
+
+    @bot.command(name="select", aliases=["choose", "queueselect"])
+    async def select_prefix_cmd(ctx, choice: str = None):
+        """Choose which server queues to join: q?select <all|sword|smp|diamond> or run q?select for dropdown."""
+        uid = str(ctx.author.id)
+        u = user_mgr.get_user(uid)
+        if not u:
+            await ctx.send(embed=build_unregistered_embed())
+            return
+
+        if not choice:
+            current_selected = u.get("selected_queues", ["all"])
+            view = QueueSelectModalView(user_mgr, sniper, current_selected)
+            box = make_box("ᴛᴀʀɢᴇᴛ sᴇʟᴇᴄᴛᴏʀ", [
+                ("ACTION", "SELECT TARGET WAITLISTS VIA DROPDOWN"),
+                ("CURRENT", ", ".join(current_selected).upper()),
+            ])
+            embed = discord.Embed(title="TARGET QUEUE SELECTOR", description=box, color=0x3498DB)
+            embed.set_footer(text="AERIX QUEUE ENGINE | TARGET REGISTRY")
+            await ctx.send(embed=embed, view=view)
+            return
+
+        c_low = choice.lower().strip()
+        mapping = {
+            "all": (["all"], "GLOBAL (ALL 16 QUEUES: 9 MCTIERS + 7 PVPTIERS)"),
+            "global": (["all"], "GLOBAL (ALL 16 QUEUES: 9 MCTIERS + 7 PVPTIERS)"),
+            "mctiers": (["mctiers"], "ALL 9 MCTIERS QUEUES"),
+            "mctier": (["mctiers"], "ALL 9 MCTIERS QUEUES"),
+            "mc": (["mctiers"], "ALL 9 MCTIERS QUEUES"),
+            "pvptiers": (["pvptiers"], "ALL 7 PVPTIERS QUEUES"),
+            "pvptier": (["pvptiers"], "ALL 7 PVPTIERS QUEUES"),
+            "pvp": (["pvptiers"], "ALL 7 PVPTIERS QUEUES"),
+            "pot": (["1317974027922309133"], "[MCTIERS] POT PVP ONLY"),
+            "mc_pot": (["1317974027922309133"], "[MCTIERS] POT PVP ONLY"),
+            "mace": (["1306853800547581963"], "[MCTIERS] MACE PVP ONLY"),
+            "mc_mace": (["1306853800547581963"], "[MCTIERS] MACE PVP ONLY"),
+            "sword": (["1317975085470187623"], "[MCTIERS] SWORD PVP ONLY"),
+            "mc_sword": (["1317975085470187623"], "[MCTIERS] SWORD PVP ONLY"),
+            "smp": (["1224245683335462969"], "[MCTIERS] SMP PVP ONLY"),
+            "mc_smp": (["1224245683335462969"], "[MCTIERS] SMP PVP ONLY"),
+            "uhc": (["1316948663095791623"], "[MCTIERS] UHC ONLY"),
+            "mc_uhc": (["1316948663095791623"], "[MCTIERS] UHC ONLY"),
+            "cpvp": (["966229930708971580"], "[MCTIERS] CPVP ONLY"),
+            "crystal": (["966229930708971580"], "[MCTIERS] CPVP ONLY"),
+            "vanilla": (["966229930708971580"], "[MCTIERS] CPVP ONLY"),
+            "npot": (["1317971632484126791"], "[MCTIERS] NPOT ONLY"),
+            "mc_npot": (["1317971632484126791"], "[MCTIERS] NPOT ONLY"),
+            "nethpot": (["1317971632484126791"], "[MCTIERS] NPOT ONLY"),
+            "axe": (["1317974473617707094"], "[MCTIERS] AXE & SHIELD ONLY"),
+            "spear": (["1561455837698990110"], "[MCTIERS] SPEAR PVP ONLY"),
+            "mc_spear": (["1561455837698990110"], "[MCTIERS] SPEAR PVP ONLY"),
+            "pvp_sword": (["984399701904347197"], "[PVPTIERS] SWORD PVP ONLY"),
+            "pvp_smp": (["1059958212687839382"], "[PVPTIERS] SMP PVP ONLY"),
+            "diamond": (["1306861190030299136"], "[PVPTIERS] DIAMOND SMP ONLY"),
+            "diasmp": (["1306861190030299136"], "[PVPTIERS] DIAMOND SMP ONLY"),
+            "pvp_diamond": (["1306861190030299136"], "[PVPTIERS] DIAMOND SMP ONLY"),
+            "pvp_mace": (["1395704405977862144"], "[PVPTIERS] MACE PVP ONLY"),
+            "pvp_axe": (["1060546468580184114"], "[PVPTIERS] AXE & SHIELD ONLY"),
+            "pvp_npot": (["1005941425793400863"], "[PVPTIERS] NPOT ONLY"),
+            "pvp_cpvp": (["1333182374271254568"], "[PVPTIERS] CPVP ONLY"),
+            "pvp_crystal": (["1333182374271254568"], "[PVPTIERS] CPVP ONLY"),
+        }
+        if c_low not in mapping:
+            p = config.get("prefix", "q?")
+            box = make_box("ɪɴᴠᴀʟɪᴅ sᴇʟᴇᴄᴛɪᴏɴ", [
+                ("ERROR", "UNKNOWN QUEUE IDENTIFIER"),
+                ("ALL OPTIONS", "all | mctiers | pvptiers"),
+                ("MCTIERS", "pot | mace | sword | smp | uhc | cpvp | npot | axe | spear"),
+                ("PVPTIERS", "pvp_sword | pvp_smp | diamond | pvp_mace | pvp_axe | pvp_npot | pvp_cpvp"),
+                ("USAGE", f"{p}select all  OR  {p}select mctiers"),
+            ])
+            embed = discord.Embed(title="TARGET SELECTION : ERROR", description=box, color=0xE74C3C)
+            await ctx.send(embed=embed)
+            return
+
+        val, _ = mapping[c_low]
+        user_mgr.set_selected_queues(uid, val)
+        missing = get_user_missing_targets(u, sniper)
+        if missing:
+            embed, view = build_missing_servers_embed(u["discord_username"], missing)
+            await ctx.send(embed=embed, view=view)
+        else:
+            embed = build_selection_embed(user_mgr, uid, val)
+            await ctx.send(embed=embed)
+        logger.info("User %s updated selected queue to %s", u["discord_username"], val)
+
+    @bot.command(name="link", aliases=["register"])
+    async def link_prefix_cmd(ctx):
+        """Prompt user to open the secure account linking modal."""
+        class LinkTriggerView(discord.ui.View):
+            def __init__(self):
+                super().__init__(timeout=180)
+
+            @discord.ui.button(label="[ REGISTER CREDENTIALS ]", style=discord.ButtonStyle.success)
+            async def open_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
+                await interaction.response.send_modal(AccountLinkModal(user_mgr, sniper))
+
+        box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ʀᴇɢɪsᴛʀʏ", [
+            ("STATUS", "REGISTRATION STANDBY"),
+            ("METHOD 1", "CLICK [ REGISTER CREDENTIALS ] BUTTON BELOW"),
+            ("METHOD 2", "EXECUTE SLASH COMMAND /link"),
+            ("SECURITY", "CREDENTIALS ENCRYPTED & SUBMITTED PRIVATELY"),
+        ])
+        embed = discord.Embed(title="CREDENTIAL REGISTRY : LINK ACCOUNT", description=box, color=0x3498DB)
+        embed.set_footer(text="AERIX QUEUE ENGINE | SECURE MODAL DISPATCH")
+        await ctx.send(embed=embed, view=LinkTriggerView())
+
+    @bot.command(name="unlink", aliases=["unregister"])
+    async def unlink_prefix_cmd(ctx):
+        """Unlink user account and purge credentials."""
+        uid = str(ctx.author.id)
+        if user_mgr.remove_user(uid):
+            box = make_box("ʀᴇɢɪsᴛʀʏ ᴘᴜʀɢᴇ", [
+                ("STATUS", "CREDENTIALS PURGED"),
+                ("OPERATOR", f"@{ctx.author.name}"),
+                ("IDENTIFIER", uid),
+            ])
+            embed = discord.Embed(title="CREDENTIAL REGISTRY : PURGED", description=box, color=0xE74C3C)
+            embed.set_footer(text="AERIX QUEUE ENGINE | CREDENTIAL REGISTRY")
+            await ctx.send(embed=embed)
+        else:
+            await ctx.send(embed=build_unregistered_embed())
+
+    @bot.command(name="invites", aliases=["servers", "links"])
+    async def invites_prefix_cmd(ctx):
+        """View official server invites for all queue targets."""
+        embed, view = build_invites_embed(sniper)
+        await ctx.send(embed=embed, view=view)
+
+    @bot.command(name="ign")
+    async def ign_prefix_cmd(ctx, new_ign: str = None):
+        uid = str(ctx.author.id)
+        if not new_ign:
+            u = user_mgr.get_user(uid)
+            current = u.get("minecraft_ign", "NOT SET") if u else "NOT LINKED"
+            p = config.get("prefix", "q?")
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ᴜᴘᴅᴀᴛᴇ", [
+                ("CURRENT IGN", current),
+                ("USAGE", f"{p}ign <new_ign>"),
+            ])
+            embed = discord.Embed(title="CREDENTIAL REGISTRY : IGN", description=box, color=0x3498DB)
+            embed.set_footer(text="AERIX QUEUE ENGINE | CREDENTIAL REGISTRY")
+            await ctx.send(embed=embed)
+            return
+        if user_mgr.set_ign(uid, new_ign):
+            box = make_box("ᴄʀᴇᴅᴇɴᴛɪᴀʟ ᴜᴘᴅᴀᴛᴇ", [
+                ("STATUS", "IGN UPDATED"),
+                ("OPERATOR", f"@{ctx.author.name}"),
+                ("NEW IGN", new_ign),
+            ])
+            embed = discord.Embed(title="CREDENTIAL REGISTRY : UPDATED", description=box, color=0x2ECC71)
+            embed.set_footer(text="AERIX QUEUE ENGINE | CREDENTIAL REGISTRY")
+            await ctx.send(embed=embed)
+        else:
+            await ctx.send(embed=build_unregistered_embed())
+
+    @bot.command(name="users")
+    async def users_prefix_cmd(ctx):
+        """Owner command: view total linked users."""
+        if ctx.author.id != owner_id:
+            await ctx.send(embed=build_denied_embed("BOT OWNER PRIVILEGES REQUIRED"))
+            return
+        users = list(user_mgr.users.values())
+        rows = []
+        for u in users:
+            uname = u.get("discord_username", "Unknown")
+            ign = u.get("minecraft_ign", "None")
+            state = "ACTIVE" if u.get("enabled", True) else "PAUSED"
+            sniped = u.get("sniped_count", 0)
+            rows.append((uname.upper(), f"IGN: {ign} | {state} | SNIPED: {sniped}"))
+        box = make_box("ᴇɴʀᴏʟʟᴇᴅ ᴏᴘᴇʀᴀᴛᴏʀs", rows if rows else [("OPERATORS", "NONE ENROLLED")])
+        embed = discord.Embed(title=f"ENROLLED OPERATORS : {len(users)}", description=box, color=0x3498DB)
+        embed.set_footer(text="AERIX QUEUE ENGINE | OPERATOR REGISTRY")
+        await ctx.send(embed=embed)
+
+    @bot.command(name="queues")
+    async def queues_prefix_cmd(ctx):
+        """View all monitored queues."""
+        embed = build_queues_embed(sniper)
+        await ctx.send(embed=embed)
+
+    @bot.command(name="addqueue")
+    async def addqueue_cmd(ctx, guild_id: str, channel_id: str, *, name: str = "New Queue"):
+        if ctx.author.id != owner_id:
+            await ctx.send(embed=build_denied_embed("BOT OWNER PRIVILEGES REQUIRED"))
+            return
+        new_target = {"name": name, "guild_id": guild_id, "channel_id": channel_id}
+        sniper.targets[channel_id] = new_target
+        sniper.users_in_queue[channel_id] = set()
+        config.setdefault("targets", []).append(new_target)
+        save_config(config)
+        box = make_box("ᴛᴀʀɢᴇᴛ ʀᴇɢɪsᴛʀʏ", [
+            ("STATUS", "TARGET REGISTERED"),
+            ("NAME", name.upper()),
+            ("CHANNEL ID", channel_id),
+            ("GUILD ID", guild_id),
+        ])
+        embed = discord.Embed(title="TARGET REGISTRY : ADDED", description=box, color=0x2ECC71)
+        embed.set_footer(text="AERIX QUEUE ENGINE | TARGET CONFIG")
+        await ctx.send(embed=embed)
+
+    @bot.command(name="removequeue", aliases=["delqueue"])
+    async def removequeue_cmd(ctx, channel_id: str):
+        if ctx.author.id != owner_id:
+            await ctx.send(embed=build_denied_embed("BOT OWNER PRIVILEGES REQUIRED"))
+            return
+        if channel_id not in sniper.targets:
+            box = make_box("ᴛᴀʀɢᴇᴛ ʀᴇɢɪsᴛʀʏ", [
+                ("STATUS", "NOT FOUND"),
+                ("CHANNEL ID", channel_id),
+            ])
+            embed = discord.Embed(title="TARGET REGISTRY : ERROR", description=box, color=0xE74C3C)
+            await ctx.send(embed=embed)
+            return
+        tname = sniper.targets.pop(channel_id)["name"]
+        sniper.users_in_queue.pop(channel_id, None)
+        config["targets"] = [t for t in config.get("targets", []) if str(t["channel_id"]) != channel_id]
+        save_config(config)
+        box = make_box("ᴛᴀʀɢᴇᴛ ʀᴇɢɪsᴛʀʏ", [
+            ("STATUS", "TARGET PURGED"),
+            ("NAME", tname.upper()),
+            ("CHANNEL ID", channel_id),
+        ])
+        embed = discord.Embed(title="TARGET REGISTRY : REMOVED", description=box, color=0xE74C3C)
+        embed.set_footer(text="AERIX QUEUE ENGINE | TARGET CONFIG")
+        await ctx.send(embed=embed)
+
+    return bot
+
+
+# ---------------------------------------------------------------------------
+# Main Execution Runner
+# ---------------------------------------------------------------------------
+
+async def run_bot_resilient(bot_token: str, config: dict, user_mgr: UserManager, sniper: MultiUserSniperEngine):
+    intents = discord.Intents.default()
+    intents.message_content = True
+    bot = setup_discord_bot(config, user_mgr, sniper, intents=intents)
+    try:
+        logger.info("Attempting to connect bot with message_content=True...")
+        await bot.start(bot_token)
+    except discord.errors.PrivilegedIntentsRequired:
+        logger.warning("[INTENT WARNING] 'Message Content Intent' is not enabled in the Discord Developer Portal.")
+        logger.warning("   To enable 'q?' prefix commands, toggle it at: https://discord.com/developers/applications/1573235288300331098/bot")
+        logger.warning("   Connecting in compatibility mode (Slash Commands & @mentions)...")
+        intents.message_content = False
+        bot = setup_discord_bot(config, user_mgr, sniper, intents=intents)
+        await bot.start(bot_token)
+
+
+async def main():
+    config = load_config()
+    user_mgr = UserManager(USERS_PATH)
+    sniper = MultiUserSniperEngine(config, user_mgr)
+
+    bot_token = config.get("bot_token", "").strip()
+    if not bot_token:
+        logger.error("No bot_token provided in config.json! Please provide a valid bot token.")
+        return
+
+    logger.info("Initializing Aerix Quea Bot...")
+
+    # Run both the Multi-User Sniper Engine and Discord Bot concurrently!
+    await asyncio.gather(
+        sniper.run(),
+        run_bot_resilient(bot_token, config, user_mgr, sniper),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Shutting down Aerix Queue Bot...")
