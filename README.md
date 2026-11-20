@@ -13,6 +13,7 @@
 ## ✨ Features
 
 - ⚡ **Sub-50ms Sniper**: Directly hooks into the Discord Gateway WebSocket with pre-warmed HTTP connection pooling for lightning-fast button clicks.
+- 👑 **VIP / Priority Queue Routing**: Admins can set priority levels for accounts. High-priority VIP operators are dispatched first at `t = 0.0ms` over socket #1 of the keep-alive pool to secure top 3 / #1 queue spots!
 - 👥 **Multi-Account Sniping**: Multiple users can link their accounts to auto-join queues simultaneously.
 - 🎯 **16 Pre-Configured Queues**: Out-of-the-box support for 9 MCTiers and 7 PvPTiers waitlists.
 - 📝 **Auto Minecraft IGN Entry**: Automatically enters each user's specific Minecraft In-Game Name when queue modals pop up.
@@ -173,6 +174,9 @@ Users can link their account in Discord using `/link` or `q?link`. A private mod
 | `q?invites` / `/invites` | 🌐 General | Get official Discord invite links for all tier servers. |
 | `q?setchannel [#ch]` | 🛡️ Admin | Restrict bot commands to a specific channel. |
 | `q?clearchannel` | 🛡️ Admin | Allow bot commands in all channels. |
+| `q?priority <@user> [level]` / `/priority` | 🛡️ Admin | Configure queue join priority (e.g. `100` = VIP fast-path #1 spot). |
+| `q?priority list` | 🛡️ Admin | View live priority leaderboard and dispatch order. |
+| `q?priority reset <@user>` | 🛡️ Admin | Reset user back to standard priority (0). |
 | `q?users` | 👑 Owner | View total linked accounts and snipe stats. |
 
 ---

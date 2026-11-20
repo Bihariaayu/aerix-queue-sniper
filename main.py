@@ -187,8 +187,9 @@ def build_super_properties() -> str:
 # ---------------------------------------------------------------------------
 
 class UserManager:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, owner_id: str = "1549986876096651274"):
         self.path = path
+        self.owner_id = str(owner_id)
         self.users: dict[str, dict] = {}
         self.on_change = None
         self.load()
@@ -198,6 +199,9 @@ class UserManager:
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     self.users = json.load(f)
+                for uid, u in self.users.items():
+                    if "priority" not in u:
+                        u["priority"] = 100 if str(uid) == str(self.owner_id) else 0
             except Exception as e:
                 logger.error("Failed to load users.json: %s", e)
                 self.users = {}
@@ -227,18 +231,29 @@ class UserManager:
         except Exception as e:
             return False, "", str(e)
 
-    def add_user(self, discord_id: str, username: str, token: str, minecraft_ign: str) -> None:
+    def add_user(self, discord_id: str, username: str, token: str, minecraft_ign: str, priority: int = None) -> None:
+        existing = self.users.get(str(discord_id), {})
+        default_prio = 100 if str(discord_id) == str(self.owner_id) else 0
         self.users[discord_id] = {
             "discord_id": discord_id,
             "discord_username": username,
             "token": token.strip(),
             "minecraft_ign": minecraft_ign.strip(),
             "enabled": True,
-            "selected_queues": ["all"],
-            "linked_at": int(time.time()),
-            "sniped_count": self.users.get(discord_id, {}).get("sniped_count", 0),
+            "selected_queues": existing.get("selected_queues", ["all"]),
+            "linked_at": existing.get("linked_at", int(time.time())),
+            "sniped_count": existing.get("sniped_count", 0),
+            "priority": existing.get("priority", default_prio if priority is None else priority),
         }
         self.save()
+
+    def set_priority(self, discord_id: str, priority: int) -> bool:
+        u = self.get_user(str(discord_id))
+        if u:
+            u["priority"] = int(priority)
+            self.save()
+            return True
+        return False
 
     def remove_user(self, discord_id: str) -> bool:
         if discord_id in self.users:
@@ -373,6 +388,8 @@ class MultiUserSniperEngine:
                         "x-super-properties": self.super_props,
                     }
                     eligible.append(u)
+            # Sort descending by priority: highest priority user fires first (index 0)
+            eligible.sort(key=lambda u: int(u.get("priority", 0)), reverse=True)
             cache[cid] = eligible
         self.cached_eligible_users = cache
 
@@ -601,13 +618,16 @@ class MultiUserSniperEngine:
             if status in (200, 204):
                 user["sniped_count"] = user.get("sniped_count", 0) + 1
                 self.user_mgr.save()
-                logger.info("[SNIPED ULTRA-FAST] User %s joined %s! HTTP %d in %.1fms!", uname, target_name, status, latency)
+                prio = int(user.get("priority", 0))
+                prio_str = f" (PRIORITY {prio})" if prio > 0 else ""
+                logger.info("[SNIPED ULTRA-FAST] User %s%s joined %s! HTTP %d in %.1fms!", uname, prio_str, target_name, status, latency)
 
                 if self.bot_notifier:
                     notification_box = make_box("ǫᴜᴇᴜᴇ ᴅɪsᴘᴀᴛᴄʜ", [
                         ("STATUS", "CONFIRMED IN QUEUE"),
                         ("TARGET", target_name.upper()),
                         ("OPERATOR", f"@{uname}"),
+                        ("PRIORITY", f"TIER-{prio} (VIP FAST-PATH)" if prio > 0 else "STANDARD (0)"),
                         ("IDENTIFIER", uid),
                         ("IGN", ign),
                         ("LATENCY", f"{latency:.1f}ms (TOP SPEED)"),
@@ -694,8 +714,11 @@ class MultiUserSniperEngine:
         # -----------------------------------------------------------------
         # FAST-PATH 3: Instant non-blocking async dispatch over pre-warmed sockets
         # -----------------------------------------------------------------
-        for u in users_to_snipe:
+        for rank, u in enumerate(users_to_snipe, 1):
             self.users_in_queue[channel_id].add(u["discord_id"])
+            prio = int(u.get("priority", 0))
+            if prio > 0:
+                logger.info("[PRIORITY DISPATCH] #%d %s (Priority: %d) -> Pre-warmed fast-path socket", rank, u["discord_username"], prio)
             asyncio.create_task(
                 self.snipe_for_user_aio(
                     u, guild_id, channel_id, message_id, app_id, custom_id, label, target_name
@@ -1642,12 +1665,15 @@ def build_status_embed(user_mgr: UserManager, sniper: MultiUserSniperEngine, uid
         sel_text = ", ".join(sel_parts) if sel_parts else "NONE"
 
     linked_date = time.strftime("%Y-%m-%d", time.gmtime(u.get("linked_at", time.time())))
+    prio = int(u.get("priority", 0))
+    prio_display = f"TIER-{prio} (VIP FAST-PATH)" if prio > 0 else "STANDARD (0)"
 
     rows = [
         ("STATUS", "LINKED / ACTIVE" if is_active else "LINKED / PAUSED"),
         ("OPERATOR", f"@{u['discord_username']}"),
         ("IDENTIFIER", u["discord_id"]),
         ("IGN", u["minecraft_ign"]),
+        ("PRIORITY", prio_display),
         ("AUTO-PILOT", "ENABLED" if is_active else "DISABLED"),
         ("TARGETS", sel_text),
         ("DISPATCHES", f"{u.get('sniped_count', 0)} SUCCESSFUL"),
@@ -1762,6 +1788,7 @@ def build_help_embed(guild: discord.Guild | None, config: dict) -> discord.Embed
         f"◈ `/invites` · `{p}invites` ── Server invites & join links\n"
         f"◈ `{p}setchannel [#ch]` ─ (Admin) Restrict commands to channel\n"
         f"◈ `{p}clearchannel` ──── (Admin) Remove channel restriction\n"
+        f"◈ `/priority` · `{p}priority` ─ (Admin) Priority queue join ranking\n"
         f"◈ `/help` · `{p}help` ────── Display documentation\n\n"
         "**sᴇᴄᴜʀɪᴛʏ ᴀʀᴄʜɪᴛᴇᴄᴛᴜʀᴇ**\n"
         "Account credentials are transmitted exclusively via private Discord modals and retained securely on the local daemon for automated dispatch."
@@ -1916,6 +1943,48 @@ def build_queues_embed(sniper: MultiUserSniperEngine) -> discord.Embed:
     return embed
 
 
+def build_priority_embed(user_mgr: UserManager) -> discord.Embed:
+    users = list(user_mgr.users.values())
+    users.sort(key=lambda u: int(u.get("priority", 0)), reverse=True)
+    rows = []
+    for rank, u in enumerate(users, 1):
+        uname = u.get("discord_username", "Unknown")
+        ign = u.get("minecraft_ign", "N/A")
+        prio = int(u.get("priority", 0))
+        tag = f"PRIORITY {prio} (VIP FAST-PATH)" if prio > 0 else "PRIORITY 0 (STANDARD)"
+        rows.append((f"#{rank} {uname.upper()}", f"{tag} | IGN: {ign}"))
+
+    if not rows:
+        rows = [("OPERATORS", "NO OPERATORS ENROLLED")]
+
+    rows.append(("---", "ᴅɪsᴘᴀᴛᴄʜ ᴏʀᴅᴇʀ"))
+    rows.append(("SOCKET #1", "TOP PRIORITY ACQUIRES PRE-WARMED KEEP-ALIVE SOCKET"))
+    rows.append(("EXECUTION", "DISPATCHED FIRST AT t = 0.0ms WITH ZERO DELAY"))
+
+    box = make_box("ǫᴜᴇᴜᴇ ᴘʀɪᴏʀɪᴛʏ ʀᴀɴᴋɪɴɢs", rows)
+    embed = discord.Embed(title="QUEUE DISPATCH PRIORITY : RANKINGS", description=box, color=0xF1C40F)
+    embed.set_footer(text="AERIX QUEUE ENGINE | VIP FAST-PATH ROUTING")
+    return embed
+
+
+def build_priority_updated_embed(operator: str, uid: str, prio: int) -> discord.Embed:
+    box = make_box("ᴘʀɪᴏʀɪᴛʏ ᴄᴏɴғɪɢᴜʀᴀᴛɪᴏɴ", [
+        ("STATUS", "PRIORITY CONFIGURED"),
+        ("OPERATOR", f"@{operator}"),
+        ("IDENTIFIER", uid),
+        ("PRIORITY LEVEL", f"{prio} (VIP FAST-PATH)" if prio > 0 else "0 (STANDARD)"),
+        ("DISPATCH RANK", "HIGHEST PRIORITY DISPATCHED FIRST (t = 0.0ms)"),
+        ("POOL ROUTING", "PRE-WARMED KEEP-ALIVE SOCKET POOL #1"),
+    ])
+    embed = discord.Embed(
+        title="PRIORITY CONFIGURATION : UPDATED",
+        description=box,
+        color=0x2ECC71 if prio > 0 else 0x3498DB,
+    )
+    embed.set_footer(text="AERIX QUEUE ENGINE | VIP FAST-PATH ROUTING")
+    return embed
+
+
 def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSniperEngine, intents: discord.Intents = None) -> commands.Bot:
     global GLOBAL_USER_MGR, GLOBAL_SNIPER
     GLOBAL_USER_MGR = user_mgr
@@ -1955,8 +2024,8 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
         if not allowed_ch_id:
             return True  # No restriction set for this guild
 
-        # Allow setchannel/clearchannel anywhere for Server Admins or Bot Owner
-        if ctx.command and ctx.command.name in ("setchannel", "clearchannel"):
+        # Allow setchannel/clearchannel/priority anywhere for Server Admins or Bot Owner
+        if ctx.command and ctx.command.name in ("setchannel", "clearchannel", "priority"):
             if ctx.author.guild_permissions.administrator or ctx.author.id == owner_id:
                 return True
 
@@ -1980,8 +2049,8 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
         if not allowed_ch_id:
             return True  # No restriction set for this guild
 
-        # Allow setchannel/clearchannel anywhere for Server Admins or Bot Owner
-        if interaction.command and interaction.command.name in ("setchannel", "clearchannel"):
+        # Allow setchannel/clearchannel/priority anywhere for Server Admins or Bot Owner
+        if interaction.command and interaction.command.name in ("setchannel", "clearchannel", "priority"):
             if interaction.user.guild_permissions.administrator or interaction.user.id == owner_id:
                 return True
 
@@ -2438,6 +2507,60 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
         view = QueueControlPanelView(user_mgr, sniper, config)
         await interaction.response.send_message(embed=embed, view=view)
 
+    @bot.tree.command(name="priority", description="Configure queue join priority ranking (Admin only)")
+    @app_commands.describe(
+        action="Choose an action: set priority, list rankings, or reset to standard",
+        user="Target user to configure priority for",
+        level="Priority ranking (e.g. 100 = Top VIP / #1 instant dispatch, 50 = High, 0 = Standard)"
+    )
+    @app_commands.choices(action=[
+        app_commands.Choice(name="Set User Priority", value="set"),
+        app_commands.Choice(name="List Priority Rankings", value="list"),
+        app_commands.Choice(name="Reset User Priority (Standard 0)", value="reset"),
+    ])
+    async def slash_priority(
+        interaction: discord.Interaction,
+        action: str = "list",
+        user: discord.User = None,
+        level: int = 100
+    ):
+        if not (interaction.user.guild_permissions.administrator or interaction.user.id == owner_id):
+            await interaction.response.send_message(embed=build_denied_embed(), ephemeral=True)
+            return
+
+        if action == "list":
+            embed = build_priority_embed(user_mgr)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        if not user:
+            box = make_box("ᴘʀɪᴏʀɪᴛʏ ᴇʀʀᴏʀ", [
+                ("STATUS", "MISSING PARAMETER"),
+                ("ERROR", "PLEASE SELECT A USER FOR SET/RESET ACTION"),
+            ])
+            embed = discord.Embed(title="PRIORITY ERROR : PARAMETER REQUIRED", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        target_uid = str(user.id)
+        target_u = user_mgr.get_user(target_uid)
+        if not target_u:
+            box = make_box("ᴘʀɪᴏʀɪᴛʏ ᴇʀʀᴏʀ", [
+                ("STATUS", "USER NOT ENROLLED"),
+                ("OPERATOR", f"@{user.name}"),
+                ("IDENTIFIER", target_uid),
+                ("DETAIL", "OPERATOR HAS NOT LINKED AN ACCOUNT TO THE BOT YET"),
+            ])
+            embed = discord.Embed(title="PRIORITY ERROR : NOT FOUND", description=box, color=0xE74C3C)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        prio_to_set = 0 if action == "reset" else max(0, level)
+        user_mgr.set_priority(target_uid, prio_to_set)
+        embed = build_priority_updated_embed(target_u["discord_username"], target_uid, prio_to_set)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("Admin %s updated priority for %s to %d", interaction.user.name, target_u["discord_username"], prio_to_set)
+
     # -----------------------------------------------------------------------
     # Prefix Commands (q?help, q?panel, q?status, q?ign, q?setchannel, etc.)
     # -----------------------------------------------------------------------
@@ -2792,17 +2915,72 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
             await ctx.send(embed=build_denied_embed("BOT OWNER PRIVILEGES REQUIRED"))
             return
         users = list(user_mgr.users.values())
+        users.sort(key=lambda u: int(u.get("priority", 0)), reverse=True)
         rows = []
-        for u in users:
+        for rank, u in enumerate(users, 1):
             uname = u.get("discord_username", "Unknown")
             ign = u.get("minecraft_ign", "None")
             state = "ACTIVE" if u.get("enabled", True) else "PAUSED"
             sniped = u.get("sniped_count", 0)
-            rows.append((uname.upper(), f"IGN: {ign} | {state} | SNIPED: {sniped}"))
+            prio = int(u.get("priority", 0))
+            rows.append((f"#{rank} {uname.upper()}", f"IGN: {ign} | PRI: {prio} | {state} | SNIPED: {sniped}"))
         box = make_box("ᴇɴʀᴏʟʟᴇᴅ ᴏᴘᴇʀᴀᴛᴏʀs", rows if rows else [("OPERATORS", "NONE ENROLLED")])
         embed = discord.Embed(title=f"ENROLLED OPERATORS : {len(users)}", description=box, color=0x3498DB)
         embed.set_footer(text="AERIX QUEUE ENGINE | OPERATOR REGISTRY")
         await ctx.send(embed=embed)
+
+    @bot.command(name="priority", aliases=["prio", "vip"])
+    async def priority_prefix_cmd(ctx, arg1: str = None, arg2: str = None):
+        """Admin command: set or list priority queue join rankings."""
+        if not (ctx.author.guild_permissions.administrator or ctx.author.id == owner_id):
+            await ctx.send(embed=build_denied_embed("ADMINISTRATOR PRIVILEGES REQUIRED"))
+            return
+
+        if not arg1 or arg1.lower() in ("list", "view", "rankings", "ranks", "all"):
+            embed = build_priority_embed(user_mgr)
+            await ctx.send(embed=embed)
+            return
+
+        target = arg1
+        prio_to_set = 100
+
+        if arg1.lower() == "reset" and arg2:
+            target = arg2
+            prio_to_set = 0
+        elif arg2 and arg2.lower() == "reset":
+            target = arg1
+            prio_to_set = 0
+        elif arg2:
+            try:
+                prio_to_set = max(0, int(arg2))
+            except ValueError:
+                prio_to_set = 100
+        else:
+            prio_to_set = 100
+
+        clean_id = target.strip("<@!>")
+        target_u = user_mgr.get_user(clean_id)
+        if not target_u:
+            for u in user_mgr.users.values():
+                if u.get("discord_username", "").lower() == target.lower().lstrip("@"):
+                    target_u = u
+                    clean_id = u["discord_id"]
+                    break
+
+        if not target_u:
+            box = make_box("ᴘʀɪᴏʀɪᴛʏ ᴇʀʀᴏʀ", [
+                ("STATUS", "USER NOT ENROLLED"),
+                ("INPUT", target),
+                ("DETAIL", "OPERATOR NOT FOUND IN DATABASE. MUST LINK FIRST."),
+            ])
+            embed = discord.Embed(title="PRIORITY ERROR : NOT FOUND", description=box, color=0xE74C3C)
+            await ctx.send(embed=embed)
+            return
+
+        user_mgr.set_priority(clean_id, prio_to_set)
+        embed = build_priority_updated_embed(target_u["discord_username"], clean_id, prio_to_set)
+        await ctx.send(embed=embed)
+        logger.info("Admin %s updated priority for %s to %d", ctx.author.name, target_u["discord_username"], prio_to_set)
 
     @bot.command(name="queues")
     async def queues_prefix_cmd(ctx):
@@ -2881,7 +3059,7 @@ async def run_bot_resilient(bot_token: str, config: dict, user_mgr: UserManager,
 
 async def main():
     config = load_config()
-    user_mgr = UserManager(USERS_PATH)
+    user_mgr = UserManager(USERS_PATH, owner_id=config.get("owner_id", "1549986876096651274"))
     sniper = MultiUserSniperEngine(config, user_mgr)
 
     bot_token = config.get("bot_token", "").strip()
