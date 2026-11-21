@@ -20,6 +20,7 @@ import base64
 import json
 import logging
 import os
+import re
 import sys
 import time
 import socket
@@ -52,6 +53,13 @@ logger.addHandler(stream_handler)
 
 GATEWAY_URI = "wss://gateway.discord.gg/?v=9&encoding=json"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+QUEUE_RATIO_RE = re.compile(r'(?:queue|waitlist|players|capacity|slots)[^\n\d]*?\(?(\d+)\s*/\s*(\d+)\)?|\((\d+)\s*/\s*(\d+)\)', re.I)
+QUEUE_NUM_RE = re.compile(r'^\s*([0-9]{1,3})\.\s+(?:<@!?\d+>|\S+)', re.M)
+QUEUE_FULL_KEYWORDS = (
+    "queue is full", "waitlist is full", "queue full", "waitlist full",
+    "capacity reached", "max players reached", "no spots remaining", "no spots available"
+)
 
 DEFAULT_INVITES = {
     # MCTiers (MC Tier)
@@ -347,6 +355,8 @@ class MultiUserSniperEngine:
         self.click_keywords = tuple(k.lower() for k in config.get("click_keywords", ["join", "queue", "waitlist", "enter", "test"]))
         self.ignore_keywords = tuple(k.lower() for k in config.get("ignore_keywords", ["leave", "cancel", "exit", "close", "stop"]))
         self.cooldown_sec = config.get("cooldown_per_message_sec", 5)
+        self.max_queue_position = int(config.get("max_queue_position", 5))
+        self.stop_if_full = bool(config.get("stop_if_full", True))
 
         # Track which users are in queue per channel: channel_id -> set of user_ids
         self.users_in_queue: dict[str, set[str]] = {cid: set() for cid in self.targets}
@@ -401,20 +411,20 @@ class MultiUserSniperEngine:
         """Returns the primary token to connect to Discord Gateway for listening."""
         owner_id = str(self.config.get("owner_id", ""))
         owner_user = self.user_mgr.get_user(owner_id)
-        if owner_user and owner_user.get("token") and owner_user.get("enabled", True):
+        if owner_user and owner_user.get("token") and len(owner_user.get("token", "")) > 20:
             return owner_user["token"]
-        active = [u for u in self.user_mgr.get_active_users() if u.get("token") and u.get("enabled", True)]
-        active.sort(key=lambda u: int(u.get("priority", 0)), reverse=True)
-        if active:
-            return active[0]["token"]
+        valid_users = [u for u in self.user_mgr.users.values() if u.get("token") and len(u.get("token", "")) > 20]
+        valid_users.sort(key=lambda u: int(u.get("priority", 0)), reverse=True)
+        if valid_users:
+            return valid_users[0]["token"]
         return ""
 
     def get_listener_tokens(self) -> list[tuple[str, str]]:
-        """Returns top active user tokens (up to 2) for dual-gateway racing: [(uname, token), ...]"""
+        """Returns top user tokens (up to 2) for dual-gateway racing: [(uname, token), ...]"""
         tokens = []
-        active = [u for u in self.user_mgr.get_active_users() if u.get("token") and u.get("enabled", True)]
-        active.sort(key=lambda u: int(u.get("priority", 0)), reverse=True)
-        for u in active[:2]:
+        valid_users = [u for u in self.user_mgr.users.values() if u.get("token") and len(u.get("token", "")) > 20]
+        valid_users.sort(key=lambda u: int(u.get("priority", 0)), reverse=True)
+        for u in valid_users[:2]:
             tokens.append((u["discord_username"], u["token"]))
         return tokens
 
@@ -462,7 +472,11 @@ class MultiUserSniperEngine:
                             self.active_components[cid] = components
                             self._sync_queue_embed_state(cid, embeds)
                             in_q_count = len(self.users_in_queue[cid])
-                            logger.info("[QUEUE OPEN] [%s] Queue is OPEN! (%d linked users currently in queue).", name, in_q_count)
+                            stop_full, curr_q, stop_r = self.check_queue_capacity(embeds, self.max_queue_position, self.stop_if_full)
+                            if stop_full:
+                                logger.info("[QUEUE FULL/OVER CAPACITY] [%s] %s. Auto-joiner is ARMED for when queue clears!", name, stop_r)
+                            else:
+                                logger.info("[QUEUE OPEN] [%s] Queue is OPEN! (%d linked users currently in queue, %s).", name, in_q_count, stop_r)
                 elif resp.status_code in (403, 404):
                     self.users_in_queue[cid].clear()
                     self.active_message_id[cid] = None
@@ -470,6 +484,53 @@ class MultiUserSniperEngine:
                     logger.info("[CHANNEL LOCKED] [%s] Channel is currently LOCKED / CLOSED. Auto-joiner is ARMED and ready for when it opens!", name)
             except Exception as exc:
                 logger.warning("[%s] Initial check error: %s", name, exc)
+
+    @staticmethod
+    def check_queue_capacity(embeds: list[dict], max_allowed_pos: int = 5, stop_if_full: bool = True) -> tuple[bool, int, str]:
+        """
+        Scans embeds to determine if queue is full or if players cannot achieve Top `max_allowed_pos`.
+        Returns (should_stop, current_count, reason).
+        """
+        if not embeds:
+            return False, 0, "No embeds (assumed open)"
+
+        for e in embeds:
+            title = (e.get("title") or "").lower()
+            desc = e.get("description") or ""
+
+            combined_text = title + " " + desc
+            for f in e.get("fields", []):
+                combined_text += " " + (f.get("name") or "") + " " + (f.get("value") or "")
+            combined_lower = combined_text.lower()
+
+            # 1. Explicit Full keywords
+            if stop_if_full:
+                for kw in QUEUE_FULL_KEYWORDS:
+                    if kw in combined_lower:
+                        return True, 999, f'Queue full keyword (\"{kw}\")'
+
+            # 2. Ratio match e.g. (20/20) or (5/5) or (3/10)
+            m = QUEUE_RATIO_RE.search(combined_text)
+            if m:
+                curr = int(m.group(1) or m.group(3))
+                max_cap = int(m.group(2) or m.group(4))
+                if stop_if_full and curr >= max_cap:
+                    return True, curr, f"Queue is full ({curr}/{max_cap})"
+                if max_allowed_pos > 0 and curr >= max_allowed_pos:
+                    return True, curr, f"Queue has {curr} players (cannot achieve Top {max_allowed_pos})"
+                return False, curr, f"Queue open ({curr}/{max_cap})"
+
+            # 3. Numbered item count in Queue / Waitlist section
+            section_match = re.search(r"(?:queue|waitlist).*?\n(.*?)(?:\n\s*\*\*|\Z)", combined_text, re.I | re.S)
+            if section_match:
+                section_text = section_match.group(1)
+                items = QUEUE_NUM_RE.findall(section_text)
+                curr = len(items)
+                if max_allowed_pos > 0 and curr >= max_allowed_pos:
+                    return True, curr, f"Queue has {curr} players listed (cannot achieve Top {max_allowed_pos})"
+                return False, curr, f"Queue has {curr} players listed"
+
+        return False, 0, "Queue open"
 
     def _is_fast_button_match(self, button: dict) -> bool:
         if button.get("disabled") is True:
@@ -774,7 +835,22 @@ class MultiUserSniperEngine:
             return
 
         # -----------------------------------------------------------------
-        # FAST PATH: Active button exists!
+        # STEP 3.5: Capacity & Top Position Guard
+        # Stop joining if queue is full OR if we cannot achieve Top N!
+        # -----------------------------------------------------------------
+        current_in_q = 0
+        if embeds:
+            should_stop, current_in_q, stop_reason = self.check_queue_capacity(
+                embeds, self.max_queue_position, self.stop_if_full
+            )
+            if should_stop:
+                target_name = self.targets[channel_id]["name"]
+                logger.info("[QUEUE GUARD] [%s] %s -> Skipping auto-join.", target_name, stop_reason)
+                self._sync_queue_embed_state(channel_id, embeds)
+                return
+
+        # -----------------------------------------------------------------
+        # FAST PATH: Active button exists & capacity verified!
         # Immediately filter eligible users and FIRE with 0ms delay!
         # -----------------------------------------------------------------
         now = time.time()
@@ -797,6 +873,18 @@ class MultiUserSniperEngine:
         app_id = str(data.get("application_id") or (data.get("author") or {}).get("id") or "1328378417145446440")
         custom_id = matched_button.get("custom_id", "")
         label = matched_button.get("label", "")
+
+        # Calculate remaining spots in Top N (default Top 5)
+        if self.max_queue_position > 0:
+            spots_left_in_top = max(0, self.max_queue_position - current_in_q)
+            if spots_left_in_top <= 0:
+                logger.info("[QUEUE GUARD] [%s] 0 spots left in Top %d (Current: %d) -> Skipping auto-join.", target_name, self.max_queue_position, current_in_q)
+                if embeds:
+                    self._sync_queue_embed_state(channel_id, embeds)
+                return
+            if len(users_to_snipe) > spots_left_in_top:
+                logger.info("[TOP-%d GUARD] [%s] Only %d spot(s) remaining in Top %d! Dispatching top %d user(s) only.", self.max_queue_position, target_name, spots_left_in_top, self.max_queue_position, spots_left_in_top)
+                users_to_snipe = users_to_snipe[:spots_left_in_top]
 
         # 1. Update debounce timestamps IMMEDIATELY before sending network packets
         for u in users_to_snipe:
@@ -1820,6 +1908,7 @@ def build_status_embed(user_mgr: UserManager, sniper: MultiUserSniperEngine, uid
         ("IDENTIFIER", u["discord_id"]),
         ("IGN", u["minecraft_ign"]),
         ("PRIORITY", prio_display),
+        ("QUEUE GUARD", f"TOP {sniper.max_queue_position} ONLY · STOP IF FULL" if sniper.max_queue_position > 0 else "UNLIMITED"),
         ("AUTO-PILOT", "ENABLED" if is_active else "DISABLED"),
         ("TARGETS", sel_text),
         ("DISPATCHES", f"{u.get('sniped_count', 0)} SUCCESSFUL"),
@@ -1879,6 +1968,7 @@ def build_panel_embed(user_mgr: UserManager, sniper: MultiUserSniperEngine) -> d
         ("MCTIERS (9)", "POT, MACE, SWORD, SMP, UHC, CPVP, NPOT, AXE, SPEAR"),
         ("PVPTIERS (5)", "SWORD, SMP, DIAMOND, MACE, AXE"),
         ("LIFECYCLE", "AUTO-STOP ON JOIN / AUTO-RESTART"),
+        ("QUEUE GUARD", f"TOP {sniper.max_queue_position} ONLY · STOP IF FULL" if sniper.max_queue_position > 0 else "UNLIMITED"),
         ("OPERATORS", f"{len(user_mgr.users)} ENROLLED ({len(user_mgr.get_active_users())} ACTIVE)"),
         ("---", "ᴄᴏɴsᴏʟᴇ ɪɴsᴛʀᴜᴄᴛɪᴏɴs"),
         ("[1] REGISTER", "SUBMIT USER TOKEN & IGN PRIVATELY"),
@@ -2707,6 +2797,45 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
         await interaction.response.send_message(embed=embed, ephemeral=True)
         logger.info("Admin %s updated priority for %s to %d", interaction.user.name, target_u["discord_username"], prio_to_set)
 
+    @bot.tree.command(name="maxposition", description="Stop joining queues if full or outside Top N position (Admin only)")
+    @app_commands.describe(
+        position="Maximum acceptable queue position (e.g. 5 for Top 5, 3 for Top 3, 0 for unlimited)",
+        stop_if_full="Whether to strictly stop joining when queue is full (True/False)"
+    )
+    async def slash_maxposition(
+        interaction: discord.Interaction,
+        position: int = 5,
+        stop_if_full: bool = True
+    ):
+        if not (interaction.user.guild_permissions.administrator or interaction.user.id == owner_id):
+            await interaction.response.send_message(embed=build_denied_embed(), ephemeral=True)
+            return
+
+        pos = max(0, position)
+        sniper.max_queue_position = pos
+        sniper.stop_if_full = bool(stop_if_full)
+        config["max_queue_position"] = pos
+        config["stop_if_full"] = bool(stop_if_full)
+        save_config(config)
+
+        pos_str = f"TOP {pos}" if pos > 0 else "UNLIMITED (OFF)"
+        full_str = "ENABLED (STRICT)" if stop_if_full else "DISABLED"
+
+        box = make_box("ǫᴜᴇᴜᴇ ɢᴜᴀʀᴅ", [
+            ("STATUS", "LIMITS UPDATED"),
+            ("MAX POSITION", pos_str),
+            ("FULL GUARD", full_str),
+            ("ENFORCEMENT", f"REFUSES JOIN IF QUEUE >= {pos} PLAYERS" if pos > 0 else "JOINS ANY OPEN QUEUE"),
+        ])
+        embed = discord.Embed(
+            title="QUEUE GUARD : CONFIGURED",
+            description=box + f"\n\nThe bot will **{'refuse to join if position is outside Top ' + str(pos) if pos > 0 else 'join regardless of position'}** and **{'stop immediately if queue is full' if stop_if_full else 'ignore full status'}**.",
+            color=0x2ECC71,
+        )
+        embed.set_footer(text="AERIX QUEUE ENGINE | POSITION GUARD")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        logger.info("Admin %s updated max_queue_position to %d, stop_if_full to %s", interaction.user.name, pos, stop_if_full)
+
     # -----------------------------------------------------------------------
     # Prefix Commands (q?help, q?panel, q?status, q?ign, q?setchannel, etc.)
     # -----------------------------------------------------------------------
@@ -3127,6 +3256,38 @@ def setup_discord_bot(config: dict, user_mgr: UserManager, sniper: MultiUserSnip
         embed = build_priority_updated_embed(target_u["discord_username"], clean_id, prio_to_set)
         await ctx.send(embed=embed)
         logger.info("Admin %s updated priority for %s to %d", ctx.author.name, target_u["discord_username"], prio_to_set)
+
+    @bot.command(name="maxposition", aliases=["top", "limit", "maxpos"])
+    async def maxposition_prefix_cmd(ctx, position: int = 5, stop_if_full: bool = True):
+        """Set max acceptable queue position and full guard (e.g. q?maxposition 5 true)."""
+        if not (ctx.author.guild_permissions.administrator or ctx.author.id == owner_id):
+            await ctx.send(embed=build_denied_embed("ADMINISTRATOR PRIVILEGES REQUIRED"))
+            return
+
+        pos = max(0, position)
+        sniper.max_queue_position = pos
+        sniper.stop_if_full = bool(stop_if_full)
+        config["max_queue_position"] = pos
+        config["stop_if_full"] = bool(stop_if_full)
+        save_config(config)
+
+        pos_str = f"TOP {pos}" if pos > 0 else "UNLIMITED (OFF)"
+        full_str = "ENABLED (STRICT)" if stop_if_full else "DISABLED"
+
+        box = make_box("ǫᴜᴇᴜᴇ ɢᴜᴀʀᴅ", [
+            ("STATUS", "LIMITS UPDATED"),
+            ("MAX POSITION", pos_str),
+            ("FULL GUARD", full_str),
+            ("ENFORCEMENT", f"REFUSES JOIN IF QUEUE >= {pos} PLAYERS" if pos > 0 else "JOINS ANY OPEN QUEUE"),
+        ])
+        embed = discord.Embed(
+            title="QUEUE GUARD : CONFIGURED",
+            description=box + f"\n\nThe bot will **{'refuse to join if position is outside Top ' + str(pos) if pos > 0 else 'join regardless of position'}** and **{'stop immediately if queue is full' if stop_if_full else 'ignore full status'}**.",
+            color=0x2ECC71,
+        )
+        embed.set_footer(text="AERIX QUEUE ENGINE | POSITION GUARD")
+        await ctx.send(embed=embed)
+        logger.info("Admin %s updated max_queue_position to %d, stop_if_full to %s", ctx.author.name, pos, stop_if_full)
 
     @bot.command(name="queues")
     async def queues_prefix_cmd(ctx):

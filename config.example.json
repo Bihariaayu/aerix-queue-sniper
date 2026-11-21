@@ -135,5 +135,7 @@
     "info",
     "rule"
   ],
-  "cooldown_per_message_sec": 5
+  "cooldown_per_message_sec": 5,
+  "max_queue_position": 5,
+  "stop_if_full": true
 }
