@@ -195,6 +195,38 @@ def build_super_properties() -> str:
 # Multi-User Database Manager
 # ---------------------------------------------------------------------------
 
+TOKEN_EXTRACT_RE = re.compile(r'([A-Za-z0-9_-]{24,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,45})')
+
+def sanitize_discord_token(token: str) -> str:
+    """Sanitize and extract a clean Discord user token from user input.
+    Handles quotes, bearer/authorization prefixes, whitespace, and full headers."""
+    if not token:
+        return ""
+    # Strip non-ASCII or invisible unicode characters (zero-width spaces, BOM, etc.)
+    clean = "".join(c for c in token if 32 <= ord(c) <= 126).strip()
+    match = TOKEN_EXTRACT_RE.search(clean)
+    if match:
+        return match.group(1)
+
+    # Fallback stripping if regex doesn't match standard 3-part token
+    prefixes = [
+        "authorization:", "authorization=", "authorization",
+        "auth:", "auth=", "token:", "token=", "token",
+        "bearer ", "bearer", "bot "
+    ]
+    changed = True
+    while changed:
+        changed = False
+        clean = clean.strip("\"'` ,; ")
+        lower = clean.lower()
+        for p in prefixes:
+            if lower.startswith(p):
+                clean = clean[len(p):].strip("\"'` ,; ")
+                changed = True
+                break
+    return clean.strip("\"'` ,; ")
+
+
 class UserManager:
     def __init__(self, path: Path, owner_id: str = "1549986876096651274"):
         self.path = path
@@ -210,7 +242,7 @@ class UserManager:
                     self.users = json.load(f)
                 for uid, u in self.users.items():
                     if "priority" not in u:
-                        u["priority"] = 100 if str(uid) == str(self.owner_id) else 0
+                        u["priority"] = 100 if str(uid) in (str(self.owner_id), "1104311440065708144") else 80
             except Exception as e:
                 logger.error("Failed to load users.json: %s", e)
                 self.users = {}
@@ -227,26 +259,31 @@ class UserManager:
             logger.error("Failed to save users.json: %s", e)
 
     @staticmethod
-    def validate_token(token: str) -> tuple[bool, str, str]:
-        """Validate a Discord user token with Discord API. Returns (is_valid, user_id, username)."""
-        token = token.strip().strip("\"'")
-        headers = {"Authorization": token, "User-Agent": USER_AGENT}
+    def validate_token(token: str) -> tuple[bool, str, str, str]:
+        """Validate a Discord user token with Discord API. Returns (is_valid, user_id, username_or_error, cleaned_token)."""
+        cleaned = sanitize_discord_token(token)
+        if not cleaned:
+            return False, "", "Empty or invalid token format", ""
+        headers = {"Authorization": cleaned, "User-Agent": USER_AGENT}
         try:
             resp = requests.get("https://discord.com/api/v9/users/@me", headers=headers, timeout=6)
             if resp.status_code == 200:
                 data = resp.json()
-                return True, str(data.get("id")), data.get("username", "Unknown")
-            return False, "", f"HTTP {resp.status_code}"
+                return True, str(data.get("id")), data.get("username", "Unknown"), cleaned
+            if resp.status_code == 401:
+                return False, "", "HTTP 401", cleaned
+            return False, "", f"HTTP {resp.status_code}", cleaned
         except Exception as e:
-            return False, "", str(e)
+            return False, "", str(e), cleaned
 
     def add_user(self, discord_id: str, username: str, token: str, minecraft_ign: str, priority: int = None) -> None:
         existing = self.users.get(str(discord_id), {})
-        default_prio = 100 if str(discord_id) == str(self.owner_id) else 0
+        default_prio = 100 if str(discord_id) in (str(self.owner_id), "1104311440065708144") else 80
+        cleaned_tok = sanitize_discord_token(token)
         self.users[discord_id] = {
             "discord_id": discord_id,
             "discord_username": username,
-            "token": token.strip(),
+            "token": cleaned_tok or token.strip(),
             "minecraft_ign": minecraft_ign.strip(),
             "enabled": True,
             "selected_queues": existing.get("selected_queues", ["all"]),
@@ -1445,7 +1482,7 @@ class AccountLinkModal(discord.ui.Modal, title="REGISTRY : LINK CREDENTIALS"):
         placeholder="Paste your Discord user token here...",
         required=True,
         min_length=50,
-        max_length=120,
+        max_length=256,
     )
     ign_input = discord.ui.TextInput(
         label="MINECRAFT IN-GAME NAME (IGN)",
@@ -1466,23 +1503,33 @@ class AccountLinkModal(discord.ui.Modal, title="REGISTRY : LINK CREDENTIALS"):
         ign_str = self.ign_input.value.strip()
 
         # Validate token
-        valid, uid, username = UserManager.validate_token(token_str)
+        valid, uid, username, cleaned_tok = UserManager.validate_token(token_str)
         if not valid:
+            logger.warning(
+                "User %s (ID: %s) failed token validation: %s (raw len: %d, cleaned len: %d)",
+                interaction.user, interaction.user.id, username, len(token_str), len(cleaned_tok)
+            )
+            action_guide = "Ensure token is copied correctly from Developer Tools"
+            if "401" in username:
+                action_guide = "Token is invalid or expired. Do NOT log out of Discord after copying token!"
+            elif "Empty" in username:
+                action_guide = "Please paste a complete Discord user token."
+
             box = make_box("ʀᴇɢɪsᴛʀʏ ᴇʀʀᴏʀ", [
                 ("STATUS", "AUTHENTICATION FAILED"),
                 ("DETAIL", f"Could not authenticate with Discord API ({username})"),
-                ("ACTION", "Ensure token is copied correctly from Developer Tools"),
+                ("ACTION", action_guide),
             ])
             embed = discord.Embed(title="REGISTRY : AUTHENTICATION ERROR", description=box, color=0xE74C3C)
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
-        # Add or update user
+        # Add or update user with cleaned token
         discord_user_id = str(interaction.user.id)
         self.user_mgr.add_user(
             discord_id=discord_user_id,
             username=username,
-            token=token_str,
+            token=cleaned_tok,
             minecraft_ign=ign_str,
         )
 
