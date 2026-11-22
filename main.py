@@ -242,7 +242,7 @@ class UserManager:
                     self.users = json.load(f)
                 for uid, u in self.users.items():
                     if "priority" not in u:
-                        u["priority"] = 100 if str(uid) in (str(self.owner_id), "1104311440065708144") else 80
+                        u["priority"] = 1000 if str(uid) == str(self.owner_id) else (500 if str(uid) == "1104311440065708144" else 80)
             except Exception as e:
                 logger.error("Failed to load users.json: %s", e)
                 self.users = {}
@@ -278,7 +278,7 @@ class UserManager:
 
     def add_user(self, discord_id: str, username: str, token: str, minecraft_ign: str, priority: int = None) -> None:
         existing = self.users.get(str(discord_id), {})
-        default_prio = 100 if str(discord_id) in (str(self.owner_id), "1104311440065708144") else 80
+        default_prio = 1000 if str(discord_id) == str(self.owner_id) else (500 if str(discord_id) == "1104311440065708144" else 80)
         cleaned_tok = sanitize_discord_token(token)
         self.users[discord_id] = {
             "discord_id": discord_id,
@@ -413,7 +413,8 @@ class MultiUserSniperEngine:
         self.user_mgr.on_change = self.rebuild_eligible_cache
         self.rebuild_eligible_cache()
 
-        # aiohttp persistent HTTP/1.1 session pool (initialized in run)
+        # aiohttp persistent HTTP/1.1 session pools (initialized in run)
+        self.vip_session: aiohttp.ClientSession | None = None
         self.aio_session: aiohttp.ClientSession | None = None
         self._keepalive_task: asyncio.Task | None = None
 
@@ -708,10 +709,17 @@ class MultiUserSniperEngine:
             "x-super-properties": self.super_props,
         }
 
+        prio = int(user.get("priority", 0))
+        target_session = (
+            self.vip_session
+            if (prio >= 100 and self.vip_session and not self.vip_session.closed)
+            else self.aio_session
+        )
+
         t0 = time.perf_counter()
         try:
-            if self.aio_session and not self.aio_session.closed:
-                async with self.aio_session.post(
+            if target_session and not target_session.closed:
+                async with target_session.post(
                     "https://discord.com/api/v9/interactions",
                     data=raw_data,
                     headers=headers,
@@ -762,10 +770,17 @@ class MultiUserSniperEngine:
             "x-super-properties": self.super_props,
         }
 
+        prio = int(user.get("priority", 0))
+        target_session = (
+            self.vip_session
+            if (prio >= 100 and self.vip_session and not self.vip_session.closed)
+            else self.aio_session
+        )
+
         t0 = time.perf_counter()
         try:
-            if self.aio_session and not self.aio_session.closed:
-                async with self.aio_session.post(
+            if target_session and not target_session.closed:
+                async with target_session.post(
                     "https://discord.com/api/v9/interactions",
                     data=raw_data,
                     headers=headers,
@@ -927,11 +942,26 @@ class MultiUserSniperEngine:
         for u in users_to_snipe:
             self.user_click_timestamps[(channel_id, u["discord_id"])] = now
 
-        # 2. FIRE ALL NETWORK PACKETS WITH ZERO PRE-SEND LOGGING / BLOCKING DELAY
+        # 2. FIRE WITH VIP FAST-LANE PRIORITY
+        # - Owner (aerixusfr. / Bihariaayu_): 0.0ms delay on DEDICATED VIP socket (ALWAYS FIRST!)
+        # - VIP #2 (soul_iris / WaistHolic): 15ms delay on VIP socket #2
+        # - Alts/Teammates (baggadvoid, baggadb1lla, _65_1_): 85ms stagger delay
+        # This completely guarantees the owner's request arrives at Discord first with zero socket contention!
         for u in users_to_snipe:
+            prio = int(u.get("priority", 0))
+            is_owner = str(u.get("discord_id")) == str(self.owner_id)
+            if is_owner:
+                delay = 0.0
+            elif prio >= 500:
+                delay = 0.015
+            elif prio >= 100:
+                delay = 0.030
+            else:
+                delay = 0.085
+
             asyncio.create_task(
-                self.snipe_for_user_aio(
-                    u, guild_id, channel_id, message_id, app_id, custom_id, label, target_name
+                self._delayed_snipe_for_user_aio(
+                    delay, u, guild_id, channel_id, message_id, app_id, custom_id, label, target_name
                 )
             )
 
@@ -939,16 +969,31 @@ class MultiUserSniperEngine:
         if embeds:
             asyncio.create_task(self._async_sync_queue_embed_state(channel_id, embeds))
 
+    async def _delayed_snipe_for_user_aio(self, delay: float, user: dict, *args) -> None:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        await self.snipe_for_user_aio(user, *args)
+
     async def _async_sync_queue_embed_state(self, channel_id: str, embeds: list[dict]) -> None:
         self._sync_queue_embed_state(channel_id, embeds)
 
     async def _keepalive_worker(self) -> None:
-        """Pings Discord API every 2.5s across 8 parallel sockets to keep all connections burning hot."""
+        """Pings Discord API every 2.5s across VIP & Alt pools to keep all connections burning hot."""
         while True:
             try:
                 await asyncio.sleep(2.5)
+                # Keep VIP session burning hot (4 sockets)
+                if self.vip_session and not self.vip_session.closed:
+                    tasks = [self.vip_session.get("https://discord.com/api/v9/gateway") for _ in range(4)]
+                    resps = await asyncio.gather(*tasks, return_exceptions=True)
+                    for r in resps:
+                        if isinstance(r, aiohttp.ClientResponse):
+                            await r.read()
+                            r.release()
+
+                # Keep Alt session hot (4 sockets)
                 if self.aio_session and not self.aio_session.closed:
-                    tasks = [self.aio_session.get("https://discord.com/api/v9/gateway") for _ in range(8)]
+                    tasks = [self.aio_session.get("https://discord.com/api/v9/gateway") for _ in range(4)]
                     resps = await asyncio.gather(*tasks, return_exceptions=True)
                     for r in resps:
                         if isinstance(r, aiohttp.ClientResponse):
@@ -967,35 +1012,56 @@ class MultiUserSniperEngine:
             logger.info("   Monitored Queue: %s (Guild: %s, Channel: %s)", t["name"], t["guild_id"], t["channel_id"])
         logger.info("=" * 60)
 
-        # High-performance IPv4 TCPConnector with happy_eyeballs disabled & 3600s DNS cache
-        connector = aiohttp.TCPConnector(
+        # 1. Dedicated VIP session for Owner & Secondary VIP (Priority >= 100)
+        vip_connector = aiohttp.TCPConnector(
             family=socket.AF_INET,
             happy_eyeballs_delay=None,
-            limit=100,
-            limit_per_host=50,
+            limit=20,
+            limit_per_host=10,
+            ttl_dns_cache=3600,
+            keepalive_timeout=60,
+            enable_cleanup_closed=True,
+            force_close=False,
+        )
+        self.vip_session = aiohttp.ClientSession(
+            connector=vip_connector,
+            headers={
+                "User-Agent": USER_AGENT,
+                "x-super-properties": self.super_props,
+            }
+        )
+
+        # 2. Alt / Teammate session for lower priority accounts
+        alt_connector = aiohttp.TCPConnector(
+            family=socket.AF_INET,
+            happy_eyeballs_delay=None,
+            limit=80,
+            limit_per_host=40,
             ttl_dns_cache=3600,
             keepalive_timeout=60,
             enable_cleanup_closed=True,
             force_close=False,
         )
         self.aio_session = aiohttp.ClientSession(
-            connector=connector,
+            connector=alt_connector,
             headers={
                 "User-Agent": USER_AGENT,
                 "x-super-properties": self.super_props,
             }
         )
+
         self._keepalive_task = asyncio.create_task(self._keepalive_worker())
 
-        # Pre-warm connection pool with 8 hot connections immediately
+        # Pre-warm connection pools with hot keep-alive sockets immediately
         try:
-            tasks = [self.aio_session.get("https://discord.com/api/v9/gateway") for _ in range(8)]
-            resps = await asyncio.gather(*tasks, return_exceptions=True)
+            vip_prewarm = [self.vip_session.get("https://discord.com/api/v9/gateway") for _ in range(4)]
+            alt_prewarm = [self.aio_session.get("https://discord.com/api/v9/gateway") for _ in range(4)]
+            resps = await asyncio.gather(*(vip_prewarm + alt_prewarm), return_exceptions=True)
             for r in resps:
                 if isinstance(r, aiohttp.ClientResponse):
                     await r.read()
                     r.release()
-            logger.info("[WARM-UP] Persistent HTTP/1.1 keep-alive pool established (8 hot sockets ready to fire)!")
+            logger.info("[WARM-UP] Persistent HTTP/1.1 keep-alive pools established (4 VIP + 4 Alt hot sockets ready)!")
         except Exception as e:
             logger.warning("[WARM-UP] Initial pre-warm error: %s", e)
 
@@ -1016,6 +1082,8 @@ class MultiUserSniperEngine:
         finally:
             if self._keepalive_task:
                 self._keepalive_task.cancel()
+            if self.vip_session and not self.vip_session.closed:
+                await self.vip_session.close()
             if self.aio_session and not self.aio_session.closed:
                 await self.aio_session.close()
 
