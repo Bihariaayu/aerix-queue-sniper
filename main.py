@@ -381,6 +381,7 @@ class MultiUserSniperEngine:
     def __init__(self, config: dict, user_mgr: UserManager, bot_notifier=None):
         self.config = config
         self.user_mgr = user_mgr
+        self.owner_id = str(config.get("owner_id") or getattr(user_mgr, "owner_id", "1549986876096651274"))
         self.bot_notifier = bot_notifier
         self.super_props = build_super_properties()
 
@@ -949,7 +950,7 @@ class MultiUserSniperEngine:
         # This completely guarantees the owner's request arrives at Discord first with zero socket contention!
         for u in users_to_snipe:
             prio = int(u.get("priority", 0))
-            is_owner = str(u.get("discord_id")) == str(self.owner_id)
+            is_owner = str(u.get("discord_id")) in (str(self.owner_id), str(getattr(self.user_mgr, "owner_id", "")), "1549986876096651274")
             if is_owner:
                 delay = 0.0
             elif prio >= 500:
